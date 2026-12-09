@@ -966,7 +966,11 @@ pub(crate) fn truncate_with_ansi(s: &str, max_width: usize) -> Cow<'_, str> {
     let mut pending: Option<Cut> = None;
     let mut cut: Option<Cut> = None;
     for (i, segment) in segments.iter().enumerate() {
-        let segment_width = segment.text.width();
+        let segment_width: usize = segment
+            .text
+            .graphemes(true)
+            .map(UnicodeWidthStr::width)
+            .sum();
         let budget = max_width
             .saturating_sub(current_width)
             .saturating_sub(suffix_width);
@@ -1706,6 +1710,10 @@ mod tests {
     #[case::reset_after_the_cut("\x1b[1mab\x1b[0mcdef", 4, "\x1b[1ma...")]
     #[case::max_width_below_the_suffix("abcdef", 2, "...")]
     #[case::max_width_zero("abcdef", 0, "...")]
+    // Arabic Lam-Alef (`لا`) is 2 separate UAX #29 graphemes of width 1 each in
+    // the frame layout, even though whole-string `UnicodeWidthStr::width("لا")`
+    // reports 1; measuring per grapheme prevents bypassing truncation.
+    #[case::multi_grapheme_ligature_measured_per_grapheme("لاab", 3, "...")]
     fn test_truncate_with_ansi(
         #[case] value: &str,
         #[case] max_width: usize,
