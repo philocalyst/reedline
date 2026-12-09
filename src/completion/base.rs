@@ -80,6 +80,12 @@ impl Edit {
             self.span.start + self.text.len() + position.saturating_sub(self.span.end)
         }
     }
+
+    /// `line` with the edit made, or `None` when the span is not a part of it.
+    pub fn on(&self, line: &str) -> Option<String> {
+        let (before, after) = (line.get(..self.span.start)?, line.get(self.span.end..)?);
+        Some([before, &self.text, after].concat())
+    }
 }
 
 /// Outcome of a [`Completer::complete`] request.

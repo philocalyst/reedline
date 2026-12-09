@@ -10,10 +10,11 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     menu::{InputMode, MenuSettings, OutputMode},
     painting::{escape_control, escape_control_keep_sgr, sgr_len, Painter},
-    CompletionOrigin, CompletionResult, Edit, Editor, LineBuffer, Span, Suggestion, Suggestions,
-    UndoBehavior,
+    Completer, CompletionOrigin, CompletionResult, Edit, Editor, LineBuffer, Span, Suggestion,
+    Suggestions, UndoBehavior,
 };
 
+use crate::utils::selection::pick_after;
 pub use crate::utils::selection::{parse_selection_char, Pick, Place, Selection};
 
 /// Appended to whatever `truncate_with_ansi` keeps, so callers must allow at
@@ -334,8 +335,79 @@ impl CompletionDisplay {
 
     /// Whether spans match the current editor buffer
     fn is_current(&self, editor: &Editor) -> bool {
-        self.computed_for
-            .matches(editor.get_buffer(), editor.insertion_point())
+        self.is_current_for(editor.get_buffer(), editor.insertion_point())
+    }
+
+    /// Whether spans match an explicit `(buffer, insertion_point)` pair.
+    fn is_current_for(&self, buffer: &str, insertion_point: usize) -> bool {
+        self.computed_for.matches(buffer, insertion_point)
+    }
+
+    /// Optimistically narrow prefix-matched suggestions when the user types
+    /// further into the same word while a background completion is
+    /// [`CompletionResult::Pending`].
+    ///
+    /// Each surviving [`Suggestion`] keeps its attached [`Suggestion::data`]
+    /// intact and aligned without copying the underlying payload.
+    pub fn narrow_pending(&mut self, editor: &Editor) -> bool {
+        if self.values.is_empty() {
+            return false;
+        }
+        let prev_buf = self.computed_for.buffer.as_str();
+        let prev_cursor = self.computed_for.insertion_point;
+        let line = editor.get_buffer();
+        let cursor = editor.insertion_point();
+        if cursor <= prev_cursor || cursor > line.len() || prev_cursor > prev_buf.len() {
+            return false;
+        }
+        if !line.is_char_boundary(cursor) || !prev_buf.is_char_boundary(prev_cursor) {
+            return false;
+        }
+        let start = self.values[0].span.start;
+        if start > prev_cursor || !prev_buf.is_char_boundary(start) || !line.is_char_boundary(start)
+        {
+            return false;
+        }
+        let prev_typed = &prev_buf[start..prev_cursor];
+        if !self
+            .values
+            .iter()
+            .all(|s| s.span == Span::new(start, prev_cursor) && s.value.starts_with(prev_typed))
+        {
+            return false;
+        }
+        if line[..start] != prev_buf[..start] || line[cursor..] != prev_buf[prev_cursor..] {
+            return false;
+        }
+        let at_word_end = line[cursor..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace);
+        let typed = &line[start..cursor];
+        if typed.is_empty() || !at_word_end {
+            return false;
+        }
+        let span = Span::new(start, cursor);
+        let narrowed: Vec<Suggestion> = self
+            .values
+            .iter()
+            .filter(|item| item.value.starts_with(typed))
+            .map(|item| Suggestion {
+                span,
+                ..item.clone()
+            })
+            .collect();
+        self.display_widths = narrowed
+            .iter()
+            .map(|s| strip_ansi_escapes::strip_str(s.display_value()).width())
+            .collect();
+        self.longest_suggestion = self.display_widths.iter().copied().max().unwrap_or(0);
+        self.shortest_base_string = typed.to_string();
+        self.values = narrowed.into();
+        self.partial = None;
+        self.computed_for = CompletionOrigin::new(line, cursor);
+        self.retained_prefix = false;
+        true
     }
 
     /// Accept suggestion at index (no-op if stale or out of range)
@@ -351,28 +423,53 @@ impl CompletionDisplay {
     /// the choices over the inserted prefix. This stays for menus outside
     /// reedline, which can build a display through [`Self::from_result`].
     pub fn common_prefix(&self, editor: &mut Editor) -> bool {
-        self.partial_for(editor)
+        self.partial_for(editor, |_| true)
             .is_some_and(|partial| apply_partial(&partial, editor))
     }
 
-    fn partial_for(&self, editor: &Editor) -> Option<Cow<'_, Edit>> {
+    /// What the suggestions that `allow` lets through share, as the completer said it or as it
+    /// is derived; `None` when the suggestions are of another line.
+    ///
+    /// When a menu marks individual suggestions disabled, disabled entries neither block
+    /// enabled entries from sharing a prefix nor splice themselves into the buffer when only
+    /// disabled entries remain.
+    fn partial_for(
+        &self,
+        editor: &Editor,
+        allow: impl Fn(&Suggestion) -> bool,
+    ) -> Option<Cow<'_, Edit>> {
         if !self.is_current(editor) {
             return None;
         }
-        match &self.partial {
-            Some(partial) => Some(Cow::Borrowed(partial)),
-            None => derive_common_prefix(editor.get_buffer(), &self.values).map(Cow::Owned),
+        if self.values.iter().all(&allow) {
+            return match &self.partial {
+                Some(partial) => Some(Cow::Borrowed(partial)),
+                None => derive_common_prefix(editor.get_buffer(), &self.values).map(Cow::Owned),
+            };
         }
+        let allowed: Vec<Suggestion> = self
+            .values
+            .iter()
+            .filter(|suggestion| allow(suggestion))
+            .cloned()
+            .collect();
+        derive_common_prefix(editor.get_buffer(), &allowed).map(Cow::Owned)
     }
 
-    /// Apply partial completion as [`Self::common_prefix`] does, and keep the
-    /// existing choices when all of them extend one replacement span.
+    /// Apply partial completion as [`Self::common_prefix`] does, over the suggestions that
+    /// `allow` lets through, and keep the existing choices when all of them extend one
+    /// replacement span.
     ///
     /// Asking the completer again after inserting a prefix such as "a " would
     /// complete the next argument instead. A choice may be the prefix itself,
     /// and may be the only one: it is still what the line was completed from.
-    pub(super) fn apply_common_prefix(&mut self, editor: &mut Editor, fresh: bool) -> CommonPrefix {
-        let Some(partial) = self.partial_for(editor) else {
+    pub(super) fn apply_common_prefix(
+        &mut self,
+        editor: &mut Editor,
+        fresh: bool,
+        allow: impl Fn(&Suggestion) -> bool,
+    ) -> CommonPrefix {
+        let Some(partial) = self.partial_for(editor, allow) else {
             return CommonPrefix::Unchanged;
         };
         let can_retain = fresh
@@ -384,9 +481,10 @@ impl CompletionDisplay {
                 .is_some_and(|base| {
                     base == self.shortest_base_string && partial.text.len() > base.len()
                 })
-            && self.values.iter().all(|value| {
-                value.span == partial.span && value.value.starts_with(&partial.text)
-            });
+            && self
+                .values
+                .iter()
+                .all(|value| value.span == partial.span && value.value.starts_with(&partial.text));
         if !apply_partial(&partial, editor) {
             return CommonPrefix::Unchanged;
         }
@@ -407,6 +505,275 @@ impl CompletionDisplay {
     /// The editor is still at the prefix we inserted, so menu navigation keeps these choices.
     pub(super) fn retains_prefix_for(&self, editor: &Editor) -> bool {
         self.retained_prefix && self.is_current(editor)
+    }
+}
+
+/// A `!` that picks a row by its place, typed right before the completion point: `cd !2`,
+/// `cd al!0`, `cd !-1`, or a bare `!` that names no row yet.
+///
+/// The place is read as [`parse_selection_char`] reads one. A `!!` is the history's last entry
+/// and names no row, nor does a `!` before `min_start` (text that was there before the menu
+/// opened in [`InputMode::Diff`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowSelector {
+    /// Where the selector is in the editor's buffer.
+    pub span: Span,
+    /// The row it names, or `None` for a bare `!`.
+    pub place: Option<Place>,
+    /// The columns the selector takes on screen.
+    pub width: usize,
+}
+
+impl RowSelector {
+    /// The selector that ends at `cursor` in `buffer`, if one starts at or after `min_start`.
+    pub fn parse(buffer: &str, cursor: usize, min_start: usize) -> Option<Self> {
+        let before = buffer.get(..cursor)?;
+        let start = before.rfind('!')?;
+        if start < min_start
+            || before[..start].ends_with('!')
+            || buffer.get(cursor..)?.starts_with('!')
+        {
+            return None;
+        }
+        let (len, pick) = pick_after(&before[start + 1..], '!')?;
+        let place = match pick {
+            Pick::First => None,
+            Pick::At(place) => Some(place),
+            Pick::Last | Pick::LastWord | Pick::Prefixed(_) => return None,
+        };
+        // What follows the `!` up to the cursor is all of the place.
+        (start + 1 + len == cursor).then(|| Self {
+            span: Span::new(start, cursor),
+            place,
+            width: before[start..].width(),
+        })
+    }
+
+    /// The edit that takes the selector out of the line.
+    pub fn removal(&self) -> Edit {
+        Edit {
+            span: self.span,
+            text: String::new(),
+        }
+    }
+}
+
+/// Reusable menu completion session combining [`CompletionDisplay`], how final
+/// its answer is, [`InputMode::Diff`] baseline tracking, and optional `!N`
+/// [`RowSelector`] stripping and atomic removal on accept.
+#[derive(Default)]
+pub struct CompletionSession {
+    completions: CompletionDisplay,
+    phase: CompletionPhase,
+    saved_input: Option<String>,
+    selector: Option<RowSelector>,
+    /// Whether a trailing `!N` picks a row instead of being completed.
+    row_selectors: bool,
+    /// Whether suggestions are narrowed by what is typed while an answer is awaited.
+    narrows_while_pending: bool,
+}
+
+impl CompletionSession {
+    /// Read a trailing `!N` as the choice of row `N`: it is left out of what the completer is
+    /// asked, and accepting replaces it together with the word.
+    #[must_use]
+    pub fn with_row_selectors(mut self) -> Self {
+        self.row_selectors = true;
+        self
+    }
+
+    /// While the completer has no answer for the line yet, keep the suggestions of the last
+    /// answer that what was typed since still begins.
+    #[must_use]
+    pub fn narrowing_while_pending(mut self) -> Self {
+        self.narrows_while_pending = true;
+        self
+    }
+
+    /// Build a session seeded with an existing [`CompletionDisplay`].
+    pub fn from_display(completions: CompletionDisplay) -> Self {
+        Self {
+            completions,
+            ..Self::default()
+        }
+    }
+
+    /// Borrow the underlying [`CompletionDisplay`] metrics and suggestions.
+    pub fn display(&self) -> &CompletionDisplay {
+        &self.completions
+    }
+
+    /// Suggestions currently held by the session.
+    pub fn suggestions(&self) -> &[Suggestion] {
+        self.completions.suggestions()
+    }
+
+    /// Active `!N` [`RowSelector`] stripped from the latest query, if any.
+    pub fn selector(&self) -> Option<RowSelector> {
+        self.selector
+    }
+
+    /// The row the active [`RowSelector`] names, if there is such a row.
+    pub fn selected_row(&self) -> Option<usize> {
+        self.selector?.place?.index_in(self.suggestions().len())
+    }
+
+    /// Whether the current results are provisional (`Pending` or `Stale`).
+    pub fn provisional(&self) -> bool {
+        self.phase.provisional()
+    }
+
+    /// Whether a background completion request is currently pending.
+    pub fn awaiting_results(&self) -> bool {
+        self.phase.awaiting_results()
+    }
+
+    /// Whether no final (`Fresh`) answer has arrived since activation.
+    pub fn awaiting_first_answer(&self) -> bool {
+        self.phase.awaiting_first_answer()
+    }
+
+    /// Reset completion results, phase, and row selector for a fresh menu activation.
+    pub fn on_activate(&mut self) {
+        self.completions = CompletionDisplay::default();
+        self.phase.on_activate();
+        self.selector = None;
+    }
+
+    /// Clear stashed [`InputMode::Diff`] baseline text and any active [`RowSelector`].
+    pub fn clear_input(&mut self) {
+        self.saved_input = None;
+        self.selector = None;
+    }
+
+    /// Asks `completer` about the editor's line and takes what it answers. Returns whether the
+    /// suggestions were replaced or narrowed.
+    ///
+    /// A session [`with_row_selectors`](Self::with_row_selectors) asks about the line without a
+    /// trailing `!N`, whose row [`selected_row`](Self::selected_row) then names. One that
+    /// [narrows while pending](Self::narrowing_while_pending) keeps the suggestions that still
+    /// fit what was typed when the completer has no answer yet.
+    pub fn update(
+        &mut self,
+        editor: &Editor,
+        completer: &mut dyn Completer,
+        settings: &MenuSettings,
+    ) -> bool {
+        let mode = settings.effective_input_mode();
+        if mode == InputMode::Diff && self.saved_input.is_none() {
+            self.saved_input = Some(editor.get_buffer().to_string());
+        }
+
+        // The line the completer is asked about: the editor's, or the editor's without the
+        // selector typed at its cursor.
+        let without_selector = self.find_selector(editor, mode).and_then(|selector| {
+            let mut asked = Editor::default();
+            let line = asked.line_buffer_mut();
+            line.set_buffer(selector.removal().on(editor.get_buffer())?);
+            line.set_insertion_point(selector.span.start);
+            Some((selector, asked))
+        });
+        let (selector, asked) = match &without_selector {
+            Some((selector, asked)) => (Some(*selector), asked),
+            None => (None, editor),
+        };
+        self.selector = selector;
+
+        let (line, pos) = completer_input(
+            asked.get_buffer(),
+            asked.completion_point(),
+            self.saved_input.as_deref(),
+            mode,
+        );
+        let (result, ranges) = completer.complete_with_base_ranges(&line, pos);
+        self.phase.note(&result);
+        match CompletionDisplay::from_result(result, &ranges, asked) {
+            Some(completions) => {
+                self.completions = completions;
+                true
+            }
+            None => self.narrows_while_pending && self.completions.narrow_pending(asked),
+        }
+    }
+
+    /// The `!N` typed at the editor's cursor since the menu opened, in a session that reads
+    /// one.
+    fn find_selector(&self, editor: &Editor, mode: InputMode) -> Option<RowSelector> {
+        if !self.row_selectors {
+            return None;
+        }
+        let buffer = editor.get_buffer();
+        // Text that was there before the menu opened is no selector.
+        let typed_from = match (mode, self.saved_input.as_deref()) {
+            (InputMode::Diff, Some(before)) => string_difference(buffer, before).0,
+            _ => 0,
+        };
+        RowSelector::parse(buffer, editor.completion_point(), typed_from)
+    }
+
+    /// Accept the suggestion at `index`, atomically stripping any active `!N` [`RowSelector`]
+    /// and splicing the suggestion in a single undo step. No-op when provisional, stale, or out of range.
+    pub fn accept(&self, index: usize, editor: &mut Editor, output_mode: Option<OutputMode>) {
+        if self.phase.provisional() {
+            return;
+        }
+        let Some(suggestion) = self.completions.suggestions().get(index).cloned() else {
+            return;
+        };
+
+        let Some(sel) = self.selector else {
+            if self.completions.is_current(editor) {
+                replace_in_buffer(Some(suggestion), editor, output_mode);
+            }
+            return;
+        };
+
+        let buffer = editor.get_buffer();
+        if editor.completion_point() != sel.span.end
+            || !buffer
+                .get(sel.span.start..sel.span.end)
+                .is_some_and(|s| s.starts_with('!'))
+        {
+            return;
+        }
+        let strip = sel.removal();
+        let Some(stripped_buf) = strip.on(buffer) else {
+            return;
+        };
+        if !self
+            .completions
+            .is_current_for(&stripped_buf, sel.span.start)
+        {
+            return;
+        }
+
+        let mut line_buffer = std::mem::take(editor.line_buffer_mut());
+        let head = strip.carry(line_buffer.cursor().head());
+        make(&strip, head, &mut line_buffer);
+        replace_in_line_buffer(&mut line_buffer, head, &suggestion, output_mode);
+        editor.set_line_buffer(line_buffer, UndoBehavior::CreateUndoPoint);
+    }
+
+    /// Inserts what the suggestions that `allow` lets through share, as
+    /// [`CompletionDisplay::apply_common_prefix`] does, keeping the choices only over a final
+    /// answer. Nothing is inserted while a `!N` selector picks a row: what it picks is taken
+    /// as it is.
+    pub(super) fn apply_common_prefix(
+        &mut self,
+        editor: &mut Editor,
+        allow: impl Fn(&Suggestion) -> bool,
+    ) -> CommonPrefix {
+        if self.selector.is_some() {
+            return CommonPrefix::Unchanged;
+        }
+        let fresh = !self.phase.provisional();
+        self.completions.apply_common_prefix(editor, fresh, allow)
+    }
+
+    /// Whether the editor is still at the prefix the session inserted, so the menu keeps its
+    /// choices.
+    pub(super) fn retains_prefix_for(&self, editor: &Editor) -> bool {
+        self.completions.retains_prefix_for(editor)
     }
 }
 
@@ -1072,6 +1439,10 @@ mod tests {
     use nu_ansi_term::Color;
     use rstest::rstest;
 
+    fn numbered(number: usize) -> Place {
+        Place::Numbered(number)
+    }
+
     #[test]
     fn suggestions_show_escape_sequences_but_keep_their_value() {
         let poisoned = Suggestion {
@@ -1296,7 +1667,7 @@ mod tests {
     /// Whether Tab inserted a common prefix, as the menus apply it to fresh
     /// results
     fn applied(display: &mut CompletionDisplay, editor: &mut Editor) -> bool {
-        display.apply_common_prefix(editor, true) != CommonPrefix::Unchanged
+        display.apply_common_prefix(editor, true, |_| true) != CommonPrefix::Unchanged
     }
 
     /// Values that all extend one span ending at the cursor stay the choices
@@ -1319,7 +1690,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut display = display_for(&editor, suggestions(&values));
 
-        let outcome = display.apply_common_prefix(&mut editor, fresh);
+        let outcome = display.apply_common_prefix(&mut editor, fresh, |_| true);
 
         assert_eq!(editor.get_buffer(), expected);
         if !fresh {
@@ -1351,7 +1722,7 @@ mod tests {
         let mut display = display_for(&editor, suggestions(values));
 
         assert_eq!(
-            display.apply_common_prefix(&mut editor, true),
+            display.apply_common_prefix(&mut editor, true, |_| true),
             CommonPrefix::Inserted
         );
         assert_eq!(editor.get_buffer(), expected);
@@ -1826,6 +2197,261 @@ mod tests {
             None,
         );
         assert!(rendered.ends_with("\x1b[4mbc\x1b[0m"), "{rendered:?}");
+    }
+
+    #[test]
+    fn narrow_pending_keeps_per_suggestion_metadata_aligned() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Meta(&'static str);
+
+        let mut editor = Editor::default();
+        editor.set_buffer("c".to_string(), UndoBehavior::CreateUndoPoint);
+        let items = vec![
+            Suggestion {
+                value: "cargo".to_string(),
+                span: Span::new(0, 1),
+                ..Default::default()
+            }
+            .with_data(Meta("cargo-meta")),
+            Suggestion {
+                value: "chmod".to_string(),
+                span: Span::new(0, 1),
+                ..Default::default()
+            }
+            .with_data(Meta("chmod-meta")),
+            Suggestion {
+                value: "cat".to_string(),
+                span: Span::new(0, 1),
+                ..Default::default()
+            }
+            .with_data(Meta("cat-meta")),
+        ];
+        let mut display = CompletionDisplay::from_result(
+            CompletionResult::fresh(items),
+            std::slice::from_ref(&(0..1)),
+            &editor,
+        )
+        .unwrap();
+
+        editor.set_buffer("ca".to_string(), UndoBehavior::CreateUndoPoint);
+        assert!(display.narrow_pending(&editor));
+
+        let values: Vec<_> = display
+            .suggestions()
+            .iter()
+            .map(|s| (&s.value[..], s.span, s.data_ref::<Meta>()))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("cargo", Span::new(0, 2), Some(&Meta("cargo-meta"))),
+                ("cat", Span::new(0, 2), Some(&Meta("cat-meta"))),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::empty("", 0, 0, None)]
+    #[case::bare_bang("!", 1, 0, Some((0, 1, None, 1)))]
+    #[case::zero("cd !0", 5, 0, Some((3, 5, Some(numbered(0)), 2)))]
+    #[case::multi_digit("cd !12", 6, 0, Some((3, 6, Some(numbered(12)), 3)))]
+    #[case::typed_prefix("cd al!0", 7, 0, Some((5, 7, Some(numbered(0)), 2)))]
+    #[case::trailing_pipe("cd !2 | pwd", 5, 0, Some((3, 5, Some(numbered(2)), 2)))]
+    #[case::multibyte_prefix("cd 日本語!1 | ls", 14, 0, Some((12, 14, Some(numbered(1)), 2)))]
+    #[case::from_the_last("cd !-1", 6, 0, Some((3, 6, Some(Place::FromLast(1)), 3)))]
+    #[case::from_the_last_so_far("cd !-", 5, 0, Some((3, 5, Some(Place::FromLast(0)), 2)))]
+    #[case::cursor_inside_the_place("cd !12", 5, 0, Some((3, 5, Some(numbered(1)), 2)))]
+    #[case::before_the_cursor_only("cd !2 x", 7, 0, None)]
+    #[case::double_bang("!!", 2, 0, None)]
+    #[case::double_bang_cursor_mid("!!", 1, 0, None)]
+    #[case::double_bang_digits("!!2", 3, 0, None)]
+    #[case::echo_double_bang_space("echo !! ", 8, 0, None)]
+    #[case::echo_double_bang_end("echo !!", 7, 0, None)]
+    #[case::pre_activation_filtered("echo !0", 7, 7, None)]
+    #[case::pre_activation_bang_plus_digit("echo !0", 7, 6, None)]
+    #[case::post_activation_at_boundary("cd !0", 5, 3, Some((3, 5, Some(numbered(0)), 2)))]
+    #[case::out_of_range_index("cd !99", 6, 0, Some((3, 6, Some(numbered(99)), 3)))]
+    #[case::past_any_place("cd !99999999999999999999999", 27, 0, Some((3, 27, Some(numbered(usize::MAX)), 24)))]
+    fn row_selector_grammar_and_bounds(
+        #[case] line: &str,
+        #[case] cursor: usize,
+        #[case] min_start: usize,
+        #[case] expected: Option<(usize, usize, Option<Place>, usize)>,
+    ) {
+        let actual = RowSelector::parse(line, cursor, min_start)
+            .map(|s| (s.span.start, s.span.end, s.place, s.width));
+        assert_eq!(
+            actual, expected,
+            "{line:?} @ {cursor} (min_start={min_start})"
+        );
+    }
+
+    /// A session as the panel menu keeps it.
+    fn selecting_session() -> CompletionSession {
+        CompletionSession::default()
+            .with_row_selectors()
+            .narrowing_while_pending()
+    }
+
+    #[test]
+    fn completion_session_bang_selector_across_input_modes_and_single_step_undo() {
+        struct ModeCompleter(InputMode);
+        impl Completer for ModeCompleter {
+            fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
+                let (start, prefix) = match self.0 {
+                    InputMode::Diff => (pos - line.len(), line),
+                    InputMode::CursorPrefix | InputMode::FullBuffer => {
+                        let before = &line[..pos];
+                        let s = before.rfind(' ').map_or(0, |i| i + 1);
+                        (s, &before[s..])
+                    }
+                };
+                let items = ["alpha", "bravo", "charlie", "delta"]
+                    .into_iter()
+                    .filter(|w| w.starts_with(prefix))
+                    .map(|w| Suggestion {
+                        value: w.into(),
+                        span: Span::new(start, pos),
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>();
+                CompletionResult::fresh(items)
+            }
+        }
+
+        for mode in [
+            InputMode::CursorPrefix,
+            InputMode::FullBuffer,
+            InputMode::Diff,
+        ] {
+            let settings = MenuSettings::default().with_input_mode(mode);
+            let mut completer = ModeCompleter(mode);
+
+            // 1. `"cd !2 | pwd"` with cursor at 5 -> `"cd charlie | pwd"` and atomic single-step Undo.
+            let mut session = selecting_session();
+            let mut editor = Editor::default();
+            let mut init_lb = LineBuffer::new();
+            init_lb.set_buffer("cd  | pwd".into());
+            init_lb.set_insertion_point(3);
+            editor.set_line_buffer(init_lb, UndoBehavior::CreateUndoPoint);
+            if mode == InputMode::Diff {
+                session.update(&editor, &mut completer, &settings);
+            }
+
+            let mut lb = LineBuffer::new();
+            lb.set_buffer("cd !2 | pwd".into());
+            lb.set_insertion_point(5);
+            editor.set_line_buffer(lb, UndoBehavior::CreateUndoPoint);
+
+            session.update(&editor, &mut completer, &settings);
+            assert_eq!(session.selected_row(), Some(2), "mode={mode:?}");
+            assert_eq!(session.suggestions().len(), 4, "mode={mode:?}");
+            session.accept(2, &mut editor, None);
+            assert_eq!(editor.get_buffer(), "cd charlie | pwd", "mode={mode:?}");
+            assert_eq!(editor.insertion_point(), 10, "mode={mode:?}");
+
+            editor.run_edit_command(&EditCommand::Undo);
+            assert_eq!(
+                editor.get_buffer(),
+                "cd !2 | pwd",
+                "single undo restores !2 in {mode:?}"
+            );
+            assert_eq!(editor.insertion_point(), 5);
+
+            // 2. Typed prefix + `!0`: `"cd ch!0"` -> `"cd charlie"`.
+            let mut session2 = selecting_session();
+            let mut ed2 = editor_with("cd ");
+            if mode == InputMode::Diff {
+                session2.update(&ed2, &mut completer, &settings);
+            }
+            ed2.set_buffer("cd ch!0".into(), UndoBehavior::CreateUndoPoint);
+            session2.update(&ed2, &mut completer, &settings);
+            assert_eq!(session2.selected_row(), Some(0), "mode={mode:?}");
+            assert_eq!(session2.suggestions()[0].value, "charlie", "mode={mode:?}");
+            session2.accept(0, &mut ed2, None);
+            assert_eq!(ed2.get_buffer(), "cd charlie", "mode={mode:?}");
+
+            // 3. Vi normal mode caret resting on `'0'` of `"cd !0"` accepts cleanly.
+            let mut vi_session = selecting_session();
+            let mut vi_ed = Editor::default();
+            let mut vi_init = LineBuffer::new();
+            vi_init.set_buffer("cd ".into());
+            vi_init.set_insertion_point(3);
+            vi_ed.set_line_buffer(vi_init, UndoBehavior::CreateUndoPoint);
+            if mode == InputMode::Diff {
+                vi_session.update(&vi_ed, &mut completer, &settings);
+            }
+            let mut vi_lb = LineBuffer::new();
+            vi_lb.set_buffer("cd !0".into());
+            vi_lb.set_insertion_point(4);
+            vi_ed.set_line_buffer(vi_lb, UndoBehavior::CreateUndoPoint);
+            vi_ed.set_edit_mode(PromptEditMode::Vi(PromptViMode::Normal));
+            vi_session.update(&vi_ed, &mut completer, &settings);
+            assert_eq!(
+                vi_session.selected_row(),
+                Some(0),
+                "vi normal mode={mode:?}"
+            );
+            vi_session.accept(0, &mut vi_ed, None);
+            assert_eq!(vi_ed.get_buffer(), "cd alpha", "vi normal mode={mode:?}");
+
+            // 4. Pre-activation `!0` in Diff mode must NOT be stripped or treated as a row selector.
+            if mode == InputMode::Diff {
+                let mut pre_session = selecting_session();
+                let mut pre_ed = editor_with("echo !0");
+                pre_session.update(&pre_ed, &mut completer, &settings);
+                assert_eq!(pre_session.selected_row(), None);
+                assert_eq!(pre_session.selector(), None);
+                pre_session.accept(0, &mut pre_ed, None);
+                assert_eq!(pre_ed.get_buffer(), "echo !0alpha");
+            }
+        }
+    }
+
+    /// A provisional answer about the line on screen has its shared prefix inserted, as a final
+    /// one does, but its choices are not kept over it: the menu asks again. Nor is one of them
+    /// accepted.
+    #[test]
+    fn completion_session_inserts_a_provisional_prefix_without_keeping_its_choices() {
+        struct Fixed(CompletionResult);
+        impl Completer for Fixed {
+            fn complete(&mut self, _line: &str, _pos: usize) -> CompletionResult {
+                self.0.clone()
+            }
+        }
+
+        let settings = MenuSettings::default();
+        let mut session = selecting_session();
+        let mut editor = editor_with("ca");
+
+        // Stale result whose origin happens to match `("ca", 2)` is still provisional!
+        let stale_same_origin = CompletionResult::Stale {
+            suggestions: vec![
+                Suggestion {
+                    value: "cargo-build".into(),
+                    span: Span::new(0, 2),
+                    ..Default::default()
+                },
+                Suggestion {
+                    value: "cargo-check".into(),
+                    span: Span::new(0, 2),
+                    ..Default::default()
+                },
+            ]
+            .into(),
+            origin: CompletionOrigin::new("ca", 2),
+            partial: None,
+        };
+        session.update(&editor, &mut Fixed(stale_same_origin), &settings);
+        assert!(session.provisional());
+        assert_eq!(
+            session.apply_common_prefix(&mut editor, |_| true),
+            CommonPrefix::Inserted
+        );
+        assert_eq!(editor.get_buffer(), "cargo-");
+        assert!(!session.retains_prefix_for(&editor));
+        session.accept(0, &mut editor, None);
+        assert_eq!(editor.get_buffer(), "cargo-");
     }
 
     /// A completer's indices need not be in order, nor given once each.

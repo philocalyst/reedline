@@ -2,8 +2,8 @@ use super::{Menu, MenuBuilder, MenuEvent, MenuPlacement, MenuSettings};
 use crate::{
     core_editor::Editor,
     menu_functions::{
-        available_lines, get_match_indices, resolve_completer_input, scroll_offset,
-        style_suggestion, truncate_with_ansi, CommonPrefix, CompletionDisplay, CompletionPhase,
+        available_lines, get_match_indices, scroll_offset, style_suggestion, truncate_with_ansi,
+        CommonPrefix, CompletionSession,
     },
     painting::{line_width, Painter},
     Completer, Suggestion,
@@ -141,12 +141,8 @@ pub struct IdeMenu {
     default_details: DefaultIdeMenuDetails,
     /// Working ide menu details keep changing based on the collected values
     working_details: IdeMenuDetails,
-    /// Suggestions currently displayed and their derived display metrics
-    completions: CompletionDisplay,
-    /// Where the menu stands between activation and a final answer about the
-    /// line on screen: visibility, what may be decided from the values, and
-    /// whether an empty menu means "still computing" or "no records".
-    phase: CompletionPhase,
+    /// Shared completion session (suggestions, phase, and `InputMode::Diff` baseline)
+    session: CompletionSession,
     /// Selected index
     selected: u16,
     /// Number of values that are skipped when printing,
@@ -154,8 +150,6 @@ pub struct IdeMenu {
     skip_values: u16,
     /// Event sent to the menu
     event: Option<MenuEvent>,
-    /// String collected after the menu is activated
-    input: Option<String>,
     /// Whether the last paint moved the completion box one column to the
     /// right for the plain selection marker. Only the paint is told whether
     /// it is colored, and a click has to land on the box as it was drawn.
@@ -169,12 +163,10 @@ impl Default for IdeMenu {
             active: false,
             default_details: DefaultIdeMenuDetails::default(),
             working_details: IdeMenuDetails::default(),
-            completions: CompletionDisplay::default(),
-            phase: CompletionPhase::Unasked,
+            session: CompletionSession::default(),
             selected: 0,
             skip_values: 0,
             event: None,
-            input: None,
             marker_shifted_box: AtomicBool::new(false),
         }
     }
@@ -343,7 +335,7 @@ fn cut_to_width(value: &str, width: usize) -> String {
 // Menu functionality
 impl IdeMenu {
     fn move_next(&mut self) {
-        if self.selected < (self.completions.suggestions().len() as u16).saturating_sub(1) {
+        if self.selected < (self.session.suggestions().len() as u16).saturating_sub(1) {
             self.selected += 1;
         } else {
             self.selected = 0;
@@ -354,13 +346,13 @@ impl IdeMenu {
         if self.selected > 0 {
             self.selected -= 1;
         } else {
-            self.selected = self.completions.suggestions().len().saturating_sub(1) as u16;
+            self.selected = self.session.suggestions().len().saturating_sub(1) as u16;
         }
     }
 
     /// Move the selection one page down, stopping at the last suggestion
     fn move_next_page(&mut self) {
-        let last = (self.completions.suggestions().len() as u16).saturating_sub(1);
+        let last = (self.session.suggestions().len() as u16).saturating_sub(1);
         self.selected = self
             .selected
             .saturating_add(self.working_details.visible_items.max(1))
@@ -379,7 +371,7 @@ impl IdeMenu {
     }
 
     fn get_value(&self) -> Option<Suggestion> {
-        self.completions.suggestions().get(self.index()).cloned()
+        self.session.suggestions().get(self.index()).cloned()
     }
 
     /// Calculates how many rows the Menu will try to use (if available)
@@ -390,7 +382,11 @@ impl IdeMenu {
             // While a background completion is still in flight there is nothing to
             // show yet, so reserve no space; otherwise the empty menu is a settled
             // result and reserves 1 line for the no_records_msg.
-            return if self.phase.awaiting_results() { 0 } else { 1 };
+            return if self.session.awaiting_results() {
+                0
+            } else {
+                1
+            };
         }
 
         if self.default_details.border.is_some() {
@@ -582,7 +578,7 @@ impl IdeMenu {
         let display_value = suggestion.display_value();
 
         let padding_right = (self.working_details.completion_width as usize)
-            .saturating_sub(self.completions.display_widths[index] + border_width + padding);
+            .saturating_sub(self.session.display().display_widths[index] + border_width + padding);
 
         let max_string_width =
             (self.working_details.completion_width as usize).saturating_sub(border_width + padding);
@@ -592,7 +588,7 @@ impl IdeMenu {
         if use_ansi_coloring {
             // TODO(ysthakur): let the user strip quotes, rather than doing it here
             let is_quote = |c: char| "`'\"".contains(c);
-            let shortest_base = &self.completions.shortest_base_string;
+            let shortest_base = &self.session.display().shortest_base_string;
             let shortest_base = shortest_base
                 .strip_prefix(is_quote)
                 .unwrap_or(shortest_base);
@@ -730,7 +726,11 @@ impl IdeMenu {
         const PADDING_SIDES: u16 = 2;
         const ELLIPSIS_WIDTH: u16 = 3;
 
-        let desired_width = (self.completions.longest_suggestion.min(u16::MAX as usize) as u16)
+        let desired_width = (self
+            .session
+            .display()
+            .longest_suggestion
+            .min(u16::MAX as usize) as u16)
             + (PADDING_SIDES * self.default_details.padding)
             + border_width;
 
@@ -762,7 +762,7 @@ impl IdeMenu {
         let mut start_pos = (base as i16 + self.default_details.cursor_offset).max(0) as u16;
 
         if self.default_details.correct_cursor_pos {
-            let base_string_width = self.completions.shortest_base_string.width();
+            let base_string_width = self.session.display().shortest_base_string.width();
             start_pos = start_pos.saturating_sub(base_string_width as u16);
         }
 
@@ -870,7 +870,7 @@ impl Menu for IdeMenu {
         editor: &mut Editor,
         completer: &mut dyn Completer,
     ) -> bool {
-        if self.completions.retains_prefix_for(editor) {
+        if self.session.retains_prefix_for(editor) {
             return false;
         }
         // If the values were already updated (e.g. quick completions are true)
@@ -879,10 +879,7 @@ impl Menu for IdeMenu {
             self.update_values(editor, completer);
         }
 
-        match self
-            .completions
-            .apply_common_prefix(editor, !self.phase.provisional())
-        {
+        match self.session.apply_common_prefix(editor, |_| true) {
             CommonPrefix::Unchanged => return false,
             CommonPrefix::Inserted => self.update_values(editor, completer),
             CommonPrefix::Retained => {
@@ -899,13 +896,12 @@ impl Menu for IdeMenu {
     }
 
     fn clear_input(&mut self) {
-        self.input = None;
+        self.session.clear_input();
     }
 
     fn on_activate(&mut self) {
         // Clear stale completions from previous activation
-        self.completions = CompletionDisplay::default();
-        self.phase.on_activate();
+        self.session.on_activate();
     }
 
     /// Queue menu event
@@ -920,11 +916,7 @@ impl Menu for IdeMenu {
     }
 
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
-        let (input, pos) = resolve_completer_input(editor, &mut self.input, &self.settings);
-        let (result, base_ranges) = completer.complete_with_base_ranges(&input, pos);
-        self.phase.note(&result);
-        if let Some(completions) = CompletionDisplay::from_result(result, &base_ranges, editor) {
-            self.completions = completions;
+        if self.session.update(editor, completer, &self.settings) {
             self.reset_position();
         }
     }
@@ -946,7 +938,7 @@ impl Menu for IdeMenu {
 
     /// Apply via `CompletionDisplay::accept` (guards against stale spans)
     fn replace_in_buffer(&self, editor: &mut Editor) {
-        self.completions
+        self.session
             .accept(self.index(), editor, self.settings.output_mode);
     }
 
@@ -956,7 +948,7 @@ impl Menu for IdeMenu {
     }
 
     fn get_values(&self) -> &[Suggestion] {
-        self.completions.suggestions()
+        self.session.suggestions()
     }
 
     fn selection_at(
@@ -1011,11 +1003,11 @@ impl Menu for IdeMenu {
     }
 
     fn results_are_provisional(&self) -> bool {
-        self.phase.provisional()
+        self.session.provisional()
     }
 
     fn is_awaiting_first_answer(&self) -> bool {
-        self.phase.awaiting_first_answer()
+        self.session.awaiting_first_answer()
     }
 
     fn menu_required_lines(&self, _terminal_columns: u16) -> u16 {
@@ -1025,7 +1017,7 @@ impl Menu for IdeMenu {
 
     fn menu_string(&self, available_lines: u16, use_ansi_coloring: bool) -> String {
         if self.get_values().is_empty() {
-            if self.phase.awaiting_results() {
+            if self.session.awaiting_results() {
                 // A background completion is still running; draw nothing rather
                 // than flashing "NO RECORDS FOUND" before the results land.
                 String::new()
@@ -1053,7 +1045,11 @@ impl Menu for IdeMenu {
             let available_values = available_lines.saturating_sub(border_width) as usize;
 
             let max_padding = self.working_details.completion_width.saturating_sub(
-                self.completions.longest_suggestion.min(u16::MAX as usize) as u16 + border_width,
+                self.session
+                    .display()
+                    .longest_suggestion
+                    .min(u16::MAX as usize) as u16
+                    + border_width,
             ) / 2;
 
             let corrected_padding = self.default_details.padding.min(max_padding) as usize;

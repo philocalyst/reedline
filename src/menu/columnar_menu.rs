@@ -2,8 +2,8 @@ use super::{Menu, MenuBuilder, MenuEvent, MenuSettings};
 use crate::{
     core_editor::Editor,
     menu_functions::{
-        available_lines, get_match_indices, resolve_completer_input, scroll_offset_usize,
-        style_suggestion, truncate_with_ansi, CommonPrefix, CompletionDisplay, CompletionPhase,
+        available_lines, get_match_indices, scroll_offset_usize, style_suggestion,
+        truncate_with_ansi, CommonPrefix, CompletionSession,
     },
     painting::Painter,
     Completer, Suggestion,
@@ -72,12 +72,8 @@ pub struct ColumnarMenu {
     min_rows: u16,
     /// Working column details keep changing based on the collected values
     working_details: ColumnDetails,
-    /// Suggestions currently displayed and their derived display metrics
-    completions: CompletionDisplay,
-    /// Where the menu stands between activation and a final answer about the
-    /// line on screen: visibility, what may be decided from the values, and
-    /// whether an empty menu means "still computing" or "no records".
-    phase: CompletionPhase,
+    /// Shared completion session (suggestions, phase, and `InputMode::Diff` baseline)
+    session: CompletionSession,
     /// Column position
     col_pos: usize,
     /// row position in the menu. Starts from 0
@@ -91,8 +87,6 @@ pub struct ColumnarMenu {
     status_cap: Option<u16>,
     /// Event sent to the menu
     event: Option<MenuEvent>,
-    /// String collected after the menu is activated
-    input: Option<String>,
 }
 
 impl Default for ColumnarMenu {
@@ -103,14 +97,12 @@ impl Default for ColumnarMenu {
             default_details: DefaultColumnDetails::default(),
             min_rows: 3,
             working_details: ColumnDetails::default(),
-            completions: CompletionDisplay::default(),
-            phase: CompletionPhase::Unasked,
+            session: CompletionSession::default(),
             col_pos: 0,
             row_pos: 0,
             skip_rows: 0,
             status_cap: None,
             event: None,
-            input: None,
         }
     }
 }
@@ -172,7 +164,7 @@ impl ColumnarMenu {
     fn move_previous(&mut self) {
         let new_index = match self.index().checked_sub(1) {
             Some(index) => index,
-            None => self.completions.suggestions().len().saturating_sub(1),
+            None => self.session.suggestions().len().saturating_sub(1),
         };
 
         (self.row_pos, self.col_pos) = self.position_from_index(new_index);
@@ -323,7 +315,7 @@ impl ColumnarMenu {
     /// The *layout* answer, so it may be 0 while a completion is still in
     /// flight; grid arithmetic asks [`grid_rows`](Self::grid_rows) instead.
     fn get_rows(&self) -> u16 {
-        if self.get_values().is_empty() && self.phase.awaiting_results() {
+        if self.get_values().is_empty() && self.session.awaiting_results() {
             // No reason to save space if we're waiting for results.
             0
         } else {
@@ -385,7 +377,8 @@ impl ColumnarMenu {
     /// [`CompletionDisplay::new`], so the index holds today; 0 keeps a
     /// mismatch painting (unpadded) instead of aborting mid-repaint.
     fn display_width(&self, index: usize) -> usize {
-        self.completions
+        self.session
+            .display()
             .display_widths
             .get(index)
             .copied()
@@ -409,7 +402,7 @@ impl ColumnarMenu {
     /// description that follows it.
     fn column_split(&self, terminal_width: usize) -> (usize, usize) {
         let maximum_left_size =
-            self.completions.longest_suggestion + self.default_details.col_padding;
+            self.session.display().longest_suggestion + self.default_details.col_padding;
         let left_text_size = terminal_width.min(maximum_left_size);
         let description_size = terminal_width.saturating_sub(left_text_size);
 
@@ -461,7 +454,8 @@ impl ColumnarMenu {
         // TODO(ysthakur): let the user strip quotes, rather than doing it here
         // Natively trim standard quote characters using a character array match.
         let base_string = self
-            .completions
+            .session
+            .display()
             .shortest_base_string
             .trim_start_matches(['`', '\'', '"']);
         let match_indices =
@@ -580,7 +574,7 @@ impl ColumnarMenu {
             // Adjusting the working width of the column based the max line width found
             // in the menu values
             let required_width =
-                self.completions.longest_suggestion + self.default_details.col_padding;
+                self.session.display().longest_suggestion + self.default_details.col_padding;
 
             // Floored: 0 on a 0-width terminal, and `possible_columns`
             // divides by this.
@@ -644,7 +638,7 @@ impl Menu for ColumnarMenu {
         editor: &mut Editor,
         completer: &mut dyn Completer,
     ) -> bool {
-        if self.completions.retains_prefix_for(editor) {
+        if self.session.retains_prefix_for(editor) {
             return false;
         }
         // If the values were already updated (e.g. quick completions are true)
@@ -653,10 +647,7 @@ impl Menu for ColumnarMenu {
             self.update_values(editor, completer);
         }
 
-        match self
-            .completions
-            .apply_common_prefix(editor, !self.phase.provisional())
-        {
+        match self.session.apply_common_prefix(editor, |_| true) {
             CommonPrefix::Unchanged => return false,
             CommonPrefix::Inserted => self.update_values(editor, completer),
             CommonPrefix::Retained => {
@@ -673,13 +664,12 @@ impl Menu for ColumnarMenu {
     }
 
     fn clear_input(&mut self) {
-        self.input = None;
+        self.session.clear_input();
     }
 
     fn on_activate(&mut self) {
         // Reset completions on activation
-        self.completions = CompletionDisplay::default();
-        self.phase.on_activate();
+        self.session.on_activate();
     }
 
     /// Queue menu event
@@ -695,12 +685,7 @@ impl Menu for ColumnarMenu {
     }
 
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
-        let (input, pos) = resolve_completer_input(editor, &mut self.input, &self.settings);
-
-        let (result, base_ranges) = completer.complete_with_base_ranges(&input, pos);
-        self.phase.note(&result);
-        if let Some(completions) = CompletionDisplay::from_result(result, &base_ranges, editor) {
-            self.completions = completions;
+        if self.session.update(editor, completer, &self.settings) {
             self.reset_position();
         }
     }
@@ -722,7 +707,7 @@ impl Menu for ColumnarMenu {
 
     /// Replace buffer at span via completion display
     fn replace_in_buffer(&self, editor: &mut Editor) {
-        self.completions
+        self.session
             .accept(self.index(), editor, self.settings.output_mode);
     }
 
@@ -733,15 +718,15 @@ impl Menu for ColumnarMenu {
 
     /// Gets values from filler that will be displayed in the menu
     fn get_values(&self) -> &[Suggestion] {
-        self.completions.suggestions()
+        self.session.suggestions()
     }
 
     fn results_are_provisional(&self) -> bool {
-        self.phase.provisional()
+        self.session.provisional()
     }
 
     fn is_awaiting_first_answer(&self) -> bool {
-        self.phase.awaiting_first_answer()
+        self.session.awaiting_first_answer()
     }
 
     fn selection_at(
@@ -799,7 +784,7 @@ impl Menu for ColumnarMenu {
         // every row down to the bottom of the screen.
         let available_lines = available_lines.min(self.status_cap.unwrap_or(u16::MAX));
         if self.get_values().is_empty() {
-            if self.phase.awaiting_results() {
+            if self.session.awaiting_results() {
                 // A background completion is still running; draw nothing rather
                 // than flashing "NO RECORDS FOUND" before the results land.
                 String::new()
@@ -1225,12 +1210,14 @@ mod tests {
             .collect();
         let mut editor = Editor::default();
         let mut menu = ColumnarMenu {
-            completions: CompletionDisplay::from_result(
-                crate::CompletionResult::fresh(values),
-                &[],
-                &editor,
-            )
-            .expect("fresh completions"),
+            session: CompletionSession::from_display(
+                crate::menu_functions::CompletionDisplay::from_result(
+                    crate::CompletionResult::fresh(values),
+                    &[],
+                    &editor,
+                )
+                .expect("fresh completions"),
+            ),
             ..Default::default()
         };
 
@@ -1270,12 +1257,14 @@ mod tests {
             })
             .collect();
         let menu = ColumnarMenu {
-            completions: CompletionDisplay::from_result(
-                crate::CompletionResult::fresh(values),
-                &[],
-                &Editor::default(),
-            )
-            .expect("fresh completions"),
+            session: CompletionSession::from_display(
+                crate::menu_functions::CompletionDisplay::from_result(
+                    crate::CompletionResult::fresh(values),
+                    &[],
+                    &Editor::default(),
+                )
+                .expect("fresh completions"),
+            ),
             ..Default::default()
         };
         let mut painter = Painter::new(W::sink());
