@@ -4,6 +4,6 @@ pub(crate) mod history;
 
 pub use base::{
     Completer, CompletionOrigin, CompletionResult, CompletionStatus, Edit, Opening, Span,
-    Suggestion, Suggestions,
+    Suggestion, SuggestionData, Suggestions,
 };
 pub use default::DefaultCompleter;

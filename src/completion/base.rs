@@ -280,6 +280,48 @@ pub trait Completer {
     }
 }
 
+/// Host-supplied typed UI metadata attached to an individual [`Suggestion`].
+///
+/// Wraps `Arc<dyn Any + Send + Sync>` so [`Suggestion`] preserves per-item host
+/// metadata across escaping and optimistic keystroke narrowing without adding
+/// generic type parameters or restricting stored payloads to [`PartialEq`].
+///
+/// Metadata rides along with a suggestion and never tells two apart: the same offer computed
+/// again is equal to the one before, though what is attached to it was made anew, and so is one
+/// that has none.
+#[derive(Clone, Default)]
+pub struct SuggestionData(Option<Arc<dyn std::any::Any + Send + Sync>>);
+
+impl SuggestionData {
+    /// Wrap a typed metadata value in [`SuggestionData`].
+    pub fn new<T: std::any::Any + Send + Sync>(value: T) -> Self {
+        Self(Some(Arc::new(value)))
+    }
+
+    /// Downcast the stored metadata to `T`, if there is some and it has that type.
+    pub fn downcast_ref<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.as_deref()?.downcast_ref::<T>()
+    }
+}
+
+impl std::fmt::Debug for SuggestionData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "SuggestionData(..)"
+        } else {
+            "SuggestionData"
+        })
+    }
+}
+
+impl PartialEq for SuggestionData {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SuggestionData {}
+
 /// Text a taken [`Suggestion`] goes on with, which the cursor is left inside: the `{  }` of a
 /// command that takes a closure.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -315,11 +357,25 @@ pub struct Suggestion {
     /// Indices of the graphemes in the suggestion that matched the typed text.
     /// Useful if using fuzzy matching.
     pub match_indices: Option<Vec<usize>>,
+    /// Optional host-supplied typed metadata for custom menu rendering and previews.
+    pub data: SuggestionData,
 }
 
 impl Suggestion {
     /// Get value to display to user for this suggestion
     pub fn display_value(&self) -> &str {
         self.display_override.as_ref().unwrap_or(&self.value)
+    }
+
+    /// Attach typed metadata to this suggestion.
+    #[must_use]
+    pub fn with_data<T: std::any::Any + Send + Sync>(mut self, data: T) -> Self {
+        self.data = SuggestionData::new(data);
+        self
+    }
+
+    /// Borrow typed metadata attached to this suggestion, if it has type `T`.
+    pub fn data_ref<T: std::any::Any>(&self) -> Option<&T> {
+        self.data.downcast_ref::<T>()
     }
 }
