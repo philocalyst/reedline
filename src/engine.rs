@@ -1441,6 +1441,15 @@ impl Reedline {
         self.editor.get_selection()
     }
 
+    /// Returns the description of the currently selected item in the visible
+    /// menu, if any.
+    pub fn selected_menu_description(&self) -> Option<&str> {
+        self.menus
+            .iter()
+            .find(|menu| menu.is_visible())
+            .and_then(|menu| menu.selected_description())
+    }
+
     /// Writes `msg` to the terminal with a following line break, its control
     /// characters shown rather than sent
     fn print_line(&mut self, msg: &str) -> Result<()> {
@@ -1775,26 +1784,30 @@ impl Reedline {
     /// the menu's values, so they are not fetched twice.
     fn decide_menu_completion(&mut self, menu_index: usize, values_updated: bool) -> bool {
         let menu = &mut self.menus[menu_index];
+        let mut refreshed = values_updated;
 
         let accept_lone_value = if self.quick_completions && menu.can_quick_complete() {
-            if !values_updated {
+            if !refreshed {
                 menu.update_values(
                     &mut self.editor,
                     self.completer.as_mut(),
                     self.history.as_ref(),
                 );
+                refreshed = true;
             }
-            // Accepting a lone *stale* value is refused downstream, since its span
-            // belongs to another line, so the menu would close over a completion that
-            // never happened.
-            menu.get_values().len() == 1 && !menu.results_are_provisional()
+            // Accepting a lone *stale* or *disabled* value is refused downstream, so the
+            // menu must not close over a completion that never happened.
+            menu.get_values().len() == 1
+                && menu.can_quick_complete()
+                && menu.can_accept_selection()
+                && !menu.results_are_provisional()
         } else {
             false
         };
 
         if !accept_lone_value && self.partial_completions {
             menu.can_partially_complete(
-                values_updated || self.quick_completions,
+                refreshed,
                 &mut self.editor,
                 self.completer.as_mut(),
                 self.history.as_ref(),
@@ -2223,8 +2236,10 @@ impl Reedline {
                     Some(menu)
                         if !menu.get_values().is_empty() && !menu.results_are_provisional() =>
                     {
-                        menu.replace_in_buffer(&mut self.editor);
-                        menu.menu_event(MenuEvent::Deactivate);
+                        if menu.can_accept_selection() {
+                            menu.replace_in_buffer(&mut self.editor);
+                            menu.menu_event(MenuEvent::Deactivate);
+                        }
                         Ok(EventStatus::Handled)
                     }
                     _ => Ok(EventStatus::Inapplicable),
@@ -2239,6 +2254,7 @@ impl Reedline {
                     // happened.
                     if menu.get_values().len() == 1
                         && menu.can_quick_complete()
+                        && menu.can_accept_selection()
                         && !menu.results_are_provisional()
                     {
                         self.handle_editor_event(prompt, ReedlineEvent::Enter)
@@ -11488,5 +11504,236 @@ mod tests {
         assert!(rl.poll_completers().ready);
         rl.settle_completions(&prompt).unwrap();
         assert_eq!(rl.current_buffer_contents(), "settled-item");
+    }
+
+
+    struct PanelFixedWords;
+
+    impl Completer for PanelFixedWords {
+        fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
+            let before = &line[..pos];
+            let start = before.rfind(' ').map_or(0, |space| space + 1);
+            let word = &before[start..];
+            CompletionResult::fresh(
+                ["alpha", "bravo", "charlie", "delta"]
+                    .iter()
+                    .filter(|value| value.starts_with(word))
+                    .map(|value| Suggestion {
+                        value: (*value).to_string(),
+                        description: Some(format!("desc {value}")),
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+    }
+
+    fn engine_with_panel_menu(line: &str, frame: bool) -> Reedline {
+        let mut rl = Reedline::create()
+            .with_ansi_colors(false)
+            .with_frame_painter(frame)
+            .with_completer(Box::new(PanelFixedWords))
+            .with_quick_completions(false)
+            .with_partial_completions(false)
+            .with_menu(ReedlineMenu::EngineCompleter(Box::new(
+                crate::PanelMenu::default()
+                    .with_name("completion_menu")
+                    .with_max_rows(6),
+            )));
+        rl.painter = Painter::new(W::screen(50, 12));
+        rl.painter.set_paints_frames(frame);
+        rl.painter.handle_resize(50, 12);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.run_edit_commands(&[EditCommand::InsertString(line.into())]);
+        rl
+    }
+
+    #[rstest]
+    fn panel_menu_navigates_and_exposes_selected_description(#[values(false, true)] frame: bool) {
+        let prompt = status_prompt();
+        let mut rl = engine_with_panel_menu("cd ", frame);
+        rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".into()))
+            .unwrap();
+        rl.repaint(&prompt).unwrap();
+        assert_eq!(rl.selected_menu_description(), Some("desc alpha"));
+        let rows = rl.painter.screen_rows_for_test();
+        assert!(rows.iter().any(|r| r.contains("> alpha")), "{rows:?}");
+
+        rl.handle_event(&prompt, ReedlineEvent::MenuNext).unwrap();
+        rl.repaint(&prompt).unwrap();
+        assert_eq!(rl.selected_menu_description(), Some("desc bravo"));
+
+        rl.handle_event(&prompt, ReedlineEvent::Enter).unwrap();
+        assert_eq!(rl.current_buffer_contents(), "cd bravo");
+    }
+
+    #[rstest]
+    fn panel_menu_bang_selector_and_mouse_click_select_rows(#[values(false, true)] frame: bool) {
+        let prompt = status_prompt();
+        let mut rl = engine_with_panel_menu("cd ", frame).with_mouse_click(MouseClickMode::Enabled);
+        rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".into()))
+            .unwrap();
+        rl.repaint(&prompt).unwrap();
+
+        let rows = rl.painter.screen_rows_for_test();
+        let row_idx = rows
+            .iter()
+            .position(|r| r.contains("charlie"))
+            .expect("charlie drawn");
+        let col_idx = rows[row_idx].find('c').unwrap();
+
+        rl.handle_event(
+            &prompt,
+            ReedlineEvent::Mouse {
+                column: u16::try_from(col_idx).unwrap(),
+                row: u16::try_from(row_idx).unwrap(),
+                button: MouseButton::Left,
+            },
+        )
+        .unwrap();
+        rl.repaint(&prompt).unwrap();
+        assert_eq!(rl.selected_menu_description(), Some("desc charlie"));
+
+        rl.handle_event(&prompt, ReedlineEvent::Enter).unwrap();
+        assert_eq!(rl.current_buffer_contents(), "cd charlie");
+
+        // Also test `!N` selector end-to-end through Reedline!
+        let mut rl2 = engine_with_panel_menu("cd ", frame);
+        rl2.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".into()))
+            .unwrap();
+        for ch_key in "!3".chars() {
+            rl2.handle_event(
+                &prompt,
+                ReedlineEvent::Edit(vec![EditCommand::InsertChar(ch_key)]),
+            )
+            .unwrap();
+            rl2.repaint(&prompt).unwrap();
+        }
+        rl2.handle_event(&prompt, ReedlineEvent::Enter).unwrap();
+        assert_eq!(rl2.current_buffer_contents(), "cd delta");
+    }
+
+    #[test]
+    fn panel_menu_skips_accepting_disabled_row_on_enter() {
+        /// [`PanelFixedWords`] with `alpha` disabled.
+        struct BlockedAlpha;
+        impl Completer for BlockedAlpha {
+            fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
+                let words = PanelFixedWords.complete(line, pos);
+                CompletionResult::fresh(
+                    words
+                        .suggestions()
+                        .iter()
+                        .map(|word| Suggestion {
+                            disabled: (word.value == "alpha").then(|| "blocked by rule".into()),
+                            ..word.clone()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+        }
+
+        let prompt = status_prompt();
+        let mut rl = Reedline::create()
+            .with_ansi_colors(false)
+            .with_frame_painter(true)
+            .with_mouse_click(MouseClickMode::Enabled)
+            .with_completer(Box::new(BlockedAlpha))
+            .with_quick_completions(false)
+            .with_partial_completions(false)
+            .with_menu(ReedlineMenu::EngineCompleter(Box::new(
+                crate::PanelMenu::default().with_name("completion_menu"),
+            )));
+        rl.painter = Painter::new(W::screen(60, 12));
+        rl.painter.set_paints_frames(true);
+        rl.painter.handle_resize(60, 12);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.run_edit_commands(&[EditCommand::InsertString("cd ".into())]);
+
+        rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".into()))
+            .unwrap();
+        rl.repaint(&prompt).unwrap();
+        // Initial selection lands on `bravo` (first enabled), and `MenuPrevious`
+        // skips disabled `alpha` to wrap to `delta`.
+        assert_eq!(rl.selected_menu_description(), Some("desc bravo"));
+        rl.handle_event(&prompt, ReedlineEvent::MenuPrevious)
+            .unwrap();
+        rl.repaint(&prompt).unwrap();
+        assert_eq!(rl.selected_menu_description(), Some("desc delta"));
+
+        // Point directly at disabled `alpha` via mouse click; `<Enter>` refuses to accept it.
+        let rows = rl.painter.screen_rows_for_test();
+        let alpha_row = rows
+            .iter()
+            .position(|r| r.contains("alpha"))
+            .expect("alpha row visible");
+        let alpha_col = rows[alpha_row].find('a').unwrap();
+        rl.handle_event(
+            &prompt,
+            ReedlineEvent::Mouse {
+                column: u16::try_from(alpha_col).unwrap(),
+                row: u16::try_from(alpha_row).unwrap(),
+                button: MouseButton::Left,
+            },
+        )
+        .unwrap();
+        rl.repaint(&prompt).unwrap();
+
+        let status = rl.handle_event(&prompt, ReedlineEvent::Enter).unwrap();
+        assert!(matches!(status, EventStatus::Handled));
+        assert!(
+            menu_is_active(&rl),
+            "menu stays open when Enter hits a disabled item"
+        );
+        assert_eq!(
+            rl.current_buffer_contents(),
+            "cd ",
+            "disabled item not accepted"
+        );
+
+        // `MenuNext` steps from disabled `alpha` to `bravo`, and `<Enter>` accepts it.
+        rl.handle_event(&prompt, ReedlineEvent::MenuNext).unwrap();
+        rl.handle_event(&prompt, ReedlineEvent::Enter).unwrap();
+        assert!(!menu_is_active(&rl));
+        assert_eq!(rl.current_buffer_contents(), "cd bravo");
+    }
+
+    #[test]
+    fn quick_and_partial_completions_never_auto_splice_lone_disabled_panel_row() {
+        struct LoneCompleter;
+        impl Completer for LoneCompleter {
+            fn complete(&mut self, _line: &str, pos: usize) -> CompletionResult {
+                CompletionResult::fresh(vec![Suggestion {
+                    value: "--blocked".into(),
+                    span: Span::new(0, pos),
+                    disabled: Some("conflicts with active flag".into()),
+                    ..Suggestion::default()
+                }])
+            }
+        }
+
+        let prompt = status_prompt();
+        let mut rl = Reedline::create()
+            .with_ansi_colors(false)
+            .with_completer(Box::new(LoneCompleter))
+            .with_quick_completions(true)
+            .with_partial_completions(true)
+            .with_menu(ReedlineMenu::EngineCompleter(Box::new(
+                crate::PanelMenu::default().with_name("completion_menu"),
+            )));
+        rl.painter = Painter::new(W::screen(60, 12));
+        rl.painter.handle_resize(60, 12);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.run_edit_commands(&[EditCommand::InsertString("--b".into())]);
+
+        rl.handle_event(&prompt, ReedlineEvent::Menu("completion_menu".into()))
+            .unwrap();
+        rl.repaint(&prompt).unwrap();
+        assert!(
+            menu_is_active(&rl),
+            "menu stays open showing why the lone item is disabled"
+        );
+        assert_eq!(rl.current_buffer_contents(), "--b");
     }
 }

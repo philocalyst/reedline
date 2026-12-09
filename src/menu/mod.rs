@@ -3,6 +3,7 @@ mod description_menu;
 mod ide_menu;
 mod list_menu;
 pub mod menu_functions;
+mod panel_menu;
 
 use crate::core_editor::Editor;
 use crate::History;
@@ -15,6 +16,7 @@ pub use ide_menu::IdeMenu;
 pub use list_menu::DescriptionPosition;
 pub use list_menu::ListMenu;
 use nu_ansi_term::{Color, Style};
+pub use panel_menu::{PanelDelegate, PanelMenu, PanelPreview, PanelRow};
 
 /// Struct to store the menu style
 pub struct MenuTextStyle {
@@ -289,6 +291,20 @@ pub trait Menu: Send {
 
     /// Select the entry with the given index.
     fn set_selection(&mut self, _index: usize) {}
+
+    /// Whether the currently highlighted entry may be accepted on `<Enter>` /
+    /// [`ReedlineEvent::MenuAccept`](crate::ReedlineEvent::MenuAccept).
+    ///
+    /// Menus with rule-blocked / disabled entries return `false` while a
+    /// disabled entry is selected so `<Enter>` skips accepting it.
+    fn can_accept_selection(&self) -> bool {
+        true
+    }
+
+    /// Description of the currently selected suggestion, if any.
+    fn selected_description(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Struct to store configuration for a menu.
@@ -762,6 +778,14 @@ impl Menu for ReedlineMenu {
 
     fn set_selection(&mut self, index: usize) {
         self.as_mut().set_selection(index);
+    }
+
+    fn can_accept_selection(&self) -> bool {
+        self.as_ref().can_accept_selection()
+    }
+
+    fn selected_description(&self) -> Option<&str> {
+        self.as_ref().selected_description()
     }
 }
 

@@ -363,6 +363,17 @@ pub struct Suggestion {
     /// Indices of the graphemes in the suggestion that matched the typed text.
     /// Useful if using fuzzy matching.
     pub match_indices: Option<Vec<usize>>,
+    /// The section the suggestion belongs to, which a [`PanelMenu`](crate::PanelMenu) shows: a
+    /// header with this text comes before the first suggestion of each run that names the same
+    /// section. Other menus ignore it.
+    pub group: Option<String>,
+    /// Dim columns a [`PanelMenu`](crate::PanelMenu) shows right of the value (a type, a field,
+    /// a mark), each aligned with the same column of the other rows. Other menus ignore them.
+    pub details: Vec<String>,
+    /// Why the suggestion cannot be accepted. A [`PanelMenu`](crate::PanelMenu) draws a
+    /// suggestion with a reason dim with the reason beside it, skips it when the selection
+    /// moves, and refuses it on `<Enter>`. Other menus ignore it.
+    pub disabled: Option<String>,
     /// Optional host-supplied typed metadata for custom menu rendering and previews.
     pub data: SuggestionData,
 }
