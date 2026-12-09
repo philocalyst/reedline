@@ -159,7 +159,7 @@ pub(crate) enum CompletionPhase {
     Unasked,
     /// Only provisional answers so far. The menu stays off screen, so one
     /// about to be closed by a lone suggestion never appears.
-    Opening(AnswerKind),
+    Opening(Provisional),
     /// A final answer landed once. Later provisional answers keep the menu on
     /// screen: stale values beat blanking it on every keystroke.
     Open(AnswerKind),
@@ -170,6 +170,13 @@ pub(crate) enum CompletionPhase {
 pub(crate) enum AnswerKind {
     /// Computed for the line on screen.
     Fresh,
+    /// One a later answer supersedes.
+    Provisional(Provisional),
+}
+
+/// An answer that a later one supersedes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Provisional {
     /// Cached values for another line: shown, never decided on.
     Stale,
     /// Nothing yet; the background work is still running.
@@ -184,29 +191,25 @@ impl CompletionPhase {
 
     /// Fold the answer to an update into the phase.
     pub(crate) fn note(&mut self, result: &CompletionResult) {
-        let kind = if result.is_pending() {
-            AnswerKind::Pending
-        } else if result.is_provisional() {
-            AnswerKind::Stale
-        } else {
-            AnswerKind::Fresh
+        let kind = match result {
+            CompletionResult::Fresh { .. } => AnswerKind::Fresh,
+            CompletionResult::Stale { .. } => AnswerKind::Provisional(Provisional::Stale),
+            CompletionResult::Pending => AnswerKind::Provisional(Provisional::Pending),
         };
         *self = match (*self, kind) {
             // Once open, no later answer can put the menu back off screen.
             (CompletionPhase::Open(_), kind) => CompletionPhase::Open(kind),
             // Only a final answer ends the opening phase.
             (_, AnswerKind::Fresh) => CompletionPhase::Open(AnswerKind::Fresh),
-            (_, kind) => CompletionPhase::Opening(kind),
+            (_, AnswerKind::Provisional(answer)) => CompletionPhase::Opening(answer),
         };
     }
 
     /// Whether the values on display may still be superseded.
     pub(crate) fn provisional(self) -> bool {
         match self {
-            CompletionPhase::Unasked => false,
-            CompletionPhase::Opening(kind) | CompletionPhase::Open(kind) => {
-                kind != AnswerKind::Fresh
-            }
+            CompletionPhase::Unasked | CompletionPhase::Open(AnswerKind::Fresh) => false,
+            CompletionPhase::Opening(_) | CompletionPhase::Open(AnswerKind::Provisional(_)) => true,
         }
     }
 
@@ -215,8 +218,8 @@ impl CompletionPhase {
     pub(crate) fn awaiting_results(self) -> bool {
         matches!(
             self,
-            CompletionPhase::Opening(AnswerKind::Pending)
-                | CompletionPhase::Open(AnswerKind::Pending)
+            CompletionPhase::Opening(Provisional::Pending)
+                | CompletionPhase::Open(AnswerKind::Provisional(Provisional::Pending))
         )
     }
 
