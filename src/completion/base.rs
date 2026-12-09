@@ -280,6 +280,16 @@ pub trait Completer {
     }
 }
 
+/// Text a taken [`Suggestion`] goes on with, which the cursor is left inside: the `{  }` of a
+/// command that takes a closure.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Opening {
+    /// The text, written after the value.
+    pub text: String,
+    /// Where the cursor is left, as a byte offset into `text`.
+    pub cursor: usize,
+}
+
 /// Suggestion returned by the Completer
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Suggestion {
@@ -299,6 +309,9 @@ pub struct Suggestion {
     /// Whether to append a space after selecting this suggestion.
     /// This helps to avoid that a completer repeats the complete suggestion.
     pub append_whitespace: bool,
+    /// What selecting this suggestion writes after `value`, in place of that space, and where
+    /// it leaves the cursor.
+    pub opening: Option<Opening>,
     /// Indices of the graphemes in the suggestion that matched the typed text.
     /// Useful if using fuzzy matching.
     pub match_indices: Option<Vec<usize>>,

@@ -611,7 +611,8 @@ fn make(edit: &Edit, cursor: usize, line_buffer: &mut LineBuffer) {
 }
 
 /// What taking `suggestion` does to `buffer`, and where it leaves a cursor that was at `head`:
-/// where the edit [carries](Edit::carry) it.
+/// in what the suggestion [opens](Suggestion::opening), or where the edit
+/// [carries](Edit::carry) it.
 pub fn taking(
     suggestion: &Suggestion,
     buffer: &str,
@@ -629,12 +630,21 @@ pub fn taking(
     let span = Span::new(start, end);
 
     let mut text = suggestion.value.clone();
-    if suggestion.append_whitespace {
-        text.push(' ');
+    match &suggestion.opening {
+        Some(opening) => {
+            let cursor = start + text.len() + floor_char_boundary(&opening.text, opening.cursor);
+            text.push_str(&opening.text);
+            (Edit { span, text }, cursor)
+        }
+        None => {
+            if suggestion.append_whitespace {
+                text.push(' ');
+            }
+            let edit = Edit { span, text };
+            let cursor = edit.carry(head);
+            (edit, cursor)
+        }
     }
-    let edit = Edit { span, text };
-    let cursor = edit.carry(head);
-    (edit, cursor)
 }
 
 /// Apply `suggestion` onto an in-flight `LineBuffer` according to `output_mode`.
@@ -1057,7 +1067,7 @@ mod tests {
     use super::*;
     use crate::PromptHelixMode;
     use crate::{
-        Completer, DefaultCompleter, EditCommand, LineBuffer, PromptEditMode, PromptViMode,
+        Completer, DefaultCompleter, EditCommand, LineBuffer, Opening, PromptEditMode, PromptViMode,
     };
     use nu_ansi_term::Color;
     use rstest::rstest;
@@ -1463,6 +1473,30 @@ mod tests {
             (output, pos),
             completer_input(&buffer, insertion_point, prev_input, input_mode)
         )
+    }
+
+    /// What a suggestion opens is written after its value, and the cursor is left inside it
+    /// wherever it was in the word that is replaced.
+    #[rstest]
+    #[case::at_the_end_of_the_word("ls | ea", 7)]
+    #[case::inside_the_word("ls | ea", 6)]
+    fn an_opening_holds_the_cursor(#[case] buffer: &str, #[case] insertion_point: usize) {
+        let mut line_buffer = LineBuffer::new();
+        line_buffer.set_buffer(buffer.to_owned());
+        line_buffer.set_insertion_point(insertion_point);
+        let suggestion = Suggestion {
+            value: "each".into(),
+            span: Span::new(5, 7),
+            append_whitespace: true,
+            opening: Some(Opening {
+                text: " {  }".into(),
+                cursor: 3,
+            }),
+            ..Default::default()
+        };
+        replace_in_line_buffer(&mut line_buffer, insertion_point, &suggestion, None);
+        assert_eq!(line_buffer.get_buffer(), "ls | each {  }");
+        assert_eq!(line_buffer.insertion_point(), "ls | each { ".len());
     }
 
     #[rstest]
