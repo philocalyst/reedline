@@ -27,8 +27,9 @@ use {
             HistoryNavigationQuery, HistorySessionId, SearchDirection, SearchQuery,
         },
         painting::{
-            continue_hint_lines, escape_control, escape_control_keep_sgr, FrameClick, Painter,
-            PainterSuspendedState, PromptLines, RenderSnapshot, TerminalTakenSignal, W,
+            continue_hint_lines, escape_control, escape_control_keep_sgr, BlockUnderMenu,
+            FrameClick, Painter, PainterSuspendedState, PromptLines, RenderSnapshot, StyledRun,
+            TerminalTakenSignal, W,
         },
         prompt::{PromptEditMode, PromptHistorySearchStatus},
         result::{ReedlineError, ReedlineErrorVariants},
@@ -493,6 +494,20 @@ impl DeferredMenuCompletion {
                 .origin
                 .matches(editor.get_buffer(), editor.insertion_point())
     }
+}
+
+/// The line as one paint draws it, before it is laid out under the prompt.
+/// Owned, so that it can be composed again when an open menu edits the line.
+struct Composed {
+    /// Where the cursor is in the buffer.
+    cursor: usize,
+    before_cursor: String,
+    after_cursor: String,
+    /// The buffer around the cursor in styled runs, for the frame layout.
+    bare_buffer: Option<(Vec<StyledRun>, Vec<StyledRun>)>,
+    hint: String,
+    /// Whether `hint` is drawn in place of auto-pair closers after the cursor.
+    hint_replaces_closers: bool,
 }
 
 /// Call [`request_repaint`](RepaintSignal::request_repaint) once
@@ -3528,15 +3543,45 @@ impl Reedline {
 
     /// Triggers a full repaint including the prompt parts
     ///
-    /// Includes the highlighting and hinting calls.
+    /// Includes the highlighting and hinting calls. An open menu is updated
+    /// against the line as this paint lays it out; one that edits the line in
+    /// that update has the line composed and laid out again before it is drawn.
     fn buffer_paint(&mut self, prompt: &dyn Prompt) -> Result<()> {
         let use_ansi_coloring = self.effective_ansi_coloring();
-        let cursor_position_in_buffer = self.editor.insertion_point();
+        let composed = self.compose(prompt, use_ansi_coloring);
+        let (mut lines, block_under_menu) =
+            self.lay_out(prompt, &composed, None, use_ansi_coloring);
+        if !self.update_active_menus(prompt, &mut lines, block_under_menu, use_ansi_coloring) {
+            return self.paint_lines(prompt, &lines, composed.cursor, use_ansi_coloring);
+        }
+
+        // What was laid out is the line before the edit. The menu was told where
+        // the cursor is on that line, so it is told again.
+        let composed = self.compose(prompt, use_ansi_coloring);
+        let indicator = self
+            .menus
+            .iter()
+            .find(|menu| menu.is_visible())
+            .map(|menu| menu.indicator().to_owned());
+        let (lines, block_under_menu) =
+            self.lay_out(prompt, &composed, indicator, use_ansi_coloring);
+        let screen_width = self.painter.screen_width();
+        if let Some(menu) = self.menus.iter_mut().find(|menu| menu.is_visible()) {
+            menu.set_cursor_pos(
+                block_under_menu
+                    .map_or_else(|| lines.cursor_pos(screen_width), |block| block.cursor),
+            );
+        }
+        self.paint_lines(prompt, &lines, composed.cursor, use_ansi_coloring)
+    }
+
+    /// The line as this paint draws it: highlighted, the selection styled, and
+    /// the hint after the cursor.
+    fn compose(&mut self, prompt: &dyn Prompt, use_ansi_coloring: bool) -> Composed {
+        let cursor = self.editor.insertion_point();
         let buffer_to_paint = self.editor.get_buffer();
 
-        let mut styled_text = self
-            .highlighter
-            .highlight(buffer_to_paint, cursor_position_in_buffer);
+        let mut styled_text = self.highlighter.highlight(buffer_to_paint, cursor);
         if let Some((from, to)) = self.editor.get_selection() {
             // With a cursor-cell style configured, the head cell gets it and
             // the selection style covers the rest of the range.
@@ -3558,16 +3603,17 @@ impl Reedline {
         }
 
         let (before_cursor, after_cursor) = styled_text.render_around_insertion_point(
-            cursor_position_in_buffer,
+            cursor,
             prompt,
             use_ansi_coloring,
             self.painter.semantic_markers(),
         );
         // The frame layout puts the continuation in itself, so that it takes
         // no buffer index. Rendered only for it, as it costs a second pass.
-        let bare_buffer = self.painter.paints_frames().then(|| {
-            styled_text.render_buffer_around(cursor_position_in_buffer, use_ansi_coloring)
-        });
+        let bare_buffer = self
+            .painter
+            .paints_frames()
+            .then(|| styled_text.render_buffer_around(cursor, use_ansi_coloring));
 
         // With only auto-pair closers after the cursor, as in `(gs|)`, a
         // hinter that continues the text before it hints from that text and
@@ -3575,7 +3621,7 @@ impl Reedline {
         // does not see closing them would drop them on accept, so none shows.
         let trailing_closers = self.trailing_closers_for_hint().map(str::to_owned);
         let hinted_line = match trailing_closers {
-            Some(_) => &buffer_to_paint[..cursor_position_in_buffer],
+            Some(_) => &buffer_to_paint[..cursor],
             None => buffer_to_paint,
         };
 
@@ -3589,7 +3635,7 @@ impl Reedline {
             self.hinter.as_mut().map_or_else(String::new, |hinter| {
                 let hint = hinter.handle(
                     hinted_line,
-                    cursor_position_in_buffer,
+                    cursor,
                     self.history.as_ref(),
                     use_ansi_coloring,
                     &self.cwd.clone().unwrap_or_else(|| {
@@ -3621,7 +3667,7 @@ impl Reedline {
                     && closer_offsets_for_hint(
                         self.highlighter.as_ref(),
                         buffer_to_paint,
-                        cursor_position_in_buffer,
+                        cursor,
                         &full,
                         closers,
                     )
@@ -3636,34 +3682,60 @@ impl Reedline {
             String::new()
         };
 
-        let lines = if hint_replaces_closers {
+        Composed {
+            cursor,
+            before_cursor,
+            after_cursor,
+            bare_buffer,
+            hint,
+            hint_replaces_closers,
+        }
+    }
+
+    /// `composed` laid out under `prompt`, with the status line and the footer
+    /// it has rows for, which are reserved for them, and with the frame painter
+    /// on, the block the painter draws above an open menu. `indicator` is the
+    /// prompt indicator of a menu that is shown.
+    fn lay_out<'a>(
+        &mut self,
+        prompt: &'a dyn Prompt,
+        composed: &'a Composed,
+        indicator: Option<String>,
+        use_ansi_coloring: bool,
+    ) -> (PromptLines<'a>, Option<BlockUnderMenu>) {
+        let lines = if composed.hint_replaces_closers {
             // The exit path reprints what follows the cursor, which is still
             // the closers, not the hint drawn over them.
             PromptLines::new(
                 prompt,
                 self.prompt_edit_mode(),
                 None,
-                &before_cursor,
+                &composed.before_cursor,
                 "",
-                &hint,
+                &composed.hint,
             )
-            .with_exit_after_cursor(&after_cursor)
+            .with_exit_after_cursor(&composed.after_cursor)
         } else {
             PromptLines::new(
                 prompt,
                 self.prompt_edit_mode(),
                 None,
-                &before_cursor,
-                &after_cursor,
-                &hint,
+                &composed.before_cursor,
+                &composed.after_cursor,
+                &composed.hint,
             )
         };
-        let lines = match &bare_buffer {
+        let mut lines = match &composed.bare_buffer {
             // Drawn in place of the closers, as above.
-            Some((before, _)) if hint_replaces_closers => lines.with_bare_buffer(before, &[]),
+            Some((before, _)) if composed.hint_replaces_closers => {
+                lines.with_bare_buffer(before, &[])
+            }
             Some((before, after)) => lines.with_bare_buffer(before, after),
             None => lines,
         };
+        if let Some(indicator) = indicator {
+            lines.prompt_indicator = indicator.into();
+        }
         // With the frame painter on, what an active menu is told below, the
         // cursor and the rows it has, comes from the frame this paint draws
         // above it. Visible or not yet: a menu that turns visible in its
@@ -3714,8 +3786,8 @@ impl Reedline {
         // that fills the screen.
         let status = match self.status_line.as_mut() {
             Some(status_line) if status_room > 0 => status_line.status(
-                buffer_to_paint,
-                cursor_position_in_buffer,
+                self.editor.get_buffer(),
+                composed.cursor,
                 screen_width,
                 use_ansi_coloring,
             ),
@@ -3725,7 +3797,7 @@ impl Reedline {
         // The footer goes on the rows after the status line. The two stay
         // apart up to the painter, so the footer gives way first, to the
         // buffer here and to a menu there.
-        let mut lines = lines
+        let lines = lines
             .with_status(&status, use_ansi_coloring)
             .with_footer(&footer, use_ansi_coloring);
         // Before the menus size themselves below the status line. Counted
@@ -3742,74 +3814,107 @@ impl Reedline {
         };
         self.painter
             .reserve_status_and_footer_rows(status_rows, footer_rows, status_room);
+        (lines, block_under_menu)
+    }
 
-        // Updating the working details of the active menu
-        for menu in self.menus.iter_mut() {
-            if menu.is_active() {
-                // A menu still waiting on its first answer stays off screen, so a Tab
-                // resolving to one suggestion never draws a menu it takes away again.
-                let was_visible = menu.is_visible();
-                if was_visible {
-                    lines.prompt_indicator = menu.indicator().to_owned().into();
-                }
-                // If the menu requires the cursor position, update it (ide menu)
-                let cursor_pos = block_under_menu
-                    .map_or_else(|| lines.cursor_pos(screen_width), |block| block.cursor);
-                menu.set_cursor_pos(cursor_pos);
+    /// Tells the active menus where the cursor is on `lines`, which shows the
+    /// indicator of the one that is shown, and updates them. Returns whether an
+    /// update edited the line, which `lines` then no longer draws.
+    fn update_active_menus(
+        &mut self,
+        prompt: &dyn Prompt,
+        lines: &mut PromptLines,
+        block_under_menu: Option<BlockUnderMenu>,
+        use_ansi_coloring: bool,
+    ) -> bool {
+        if !self.menus.iter().any(|menu| menu.is_active()) {
+            return false;
+        }
+        let screen_width = self.painter.screen_width();
+        let buffer_before = self.editor.get_buffer().to_owned();
+        let cursor_before = self.editor.insertion_point();
+        let selection_before = self.editor.get_selection();
 
-                menu.update_working_details(
-                    &mut self.editor,
-                    self.completer.as_mut(),
-                    self.history.as_ref(),
-                    &self.painter,
-                );
+        for menu in self.menus.iter_mut().filter(|menu| menu.is_active()) {
+            // A menu still waiting on its first answer stays off screen, so a
+            // Tab resolving to one suggestion never draws a menu it takes away
+            // again.
+            let was_visible = menu.is_visible();
+            if was_visible {
+                lines.prompt_indicator = menu.indicator().to_owned().into();
+            }
+            // If the menu requires the cursor position, update it (ide menu)
+            let cursor_pos = block_under_menu
+                .map_or_else(|| lines.cursor_pos(screen_width), |block| block.cursor);
+            menu.set_cursor_pos(cursor_pos);
 
-                // That update is where a first answer lands and ends the opening phase,
-                // so ask again: the painter picks the menu to draw below, and an
-                // indicator saying otherwise would draw its rows under the ordinary
-                // prompt. Reading it twice is the price of the loop: the indicator sets
-                // the prompt width that positions the cursor, which the update consumes.
-                if menu.is_visible() {
-                    lines.prompt_indicator = menu.indicator().to_owned().into();
-                    // A menu that turned visible in that update was told the cursor
-                    // of a prompt with the indicator it replaces. The cursor is
-                    // worked out again with its own, and the menu places itself
-                    // once more: its event is spent, so nothing is asked of the
-                    // completer twice. Otherwise a menu that hangs from the
-                    // cursor, as the IDE menu does, opens where the cursor was and
-                    // moves by the difference on the next paint.
-                    if !was_visible {
-                        let cursor_pos = match block_under_menu {
-                            Some(_) => {
-                                self.painter
-                                    .measure_block_under_menu(
-                                        prompt,
-                                        &lines,
-                                        None,
-                                        menu.placement(use_ansi_coloring),
-                                        use_ansi_coloring,
-                                    )
-                                    .cursor
-                            }
-                            None => lines.cursor_pos(screen_width),
-                        };
-                        menu.set_cursor_pos(cursor_pos);
-                        menu.update_working_details(
-                            &mut self.editor,
-                            self.completer.as_mut(),
-                            self.history.as_ref(),
-                            &self.painter,
-                        );
-                    }
+            menu.update_working_details(
+                &mut self.editor,
+                self.completer.as_mut(),
+                self.history.as_ref(),
+                &self.painter,
+            );
+
+            // That update is where a first answer lands and ends the opening
+            // phase, so ask again: the painter picks the menu to draw below,
+            // and an indicator saying otherwise would draw its rows under the
+            // ordinary prompt. Reading it twice is the price of the order: the
+            // indicator sets the prompt width that positions the cursor, which
+            // the update consumes.
+            if menu.is_visible() {
+                lines.prompt_indicator = menu.indicator().to_owned().into();
+                // A menu that turned visible in that update was told the cursor
+                // of a prompt with the indicator it replaces. The cursor is
+                // worked out again with its own, and the menu places itself once
+                // more: its event is spent, so nothing is asked of the completer
+                // twice. Otherwise a menu that hangs from the cursor, as the IDE
+                // menu does, opens where the cursor was and moves by the
+                // difference on the next paint.
+                if !was_visible {
+                    let cursor_pos = match block_under_menu {
+                        Some(_) => {
+                            self.painter
+                                .measure_block_under_menu(
+                                    prompt,
+                                    lines,
+                                    None,
+                                    menu.placement(use_ansi_coloring),
+                                    use_ansi_coloring,
+                                )
+                                .cursor
+                        }
+                        None => lines.cursor_pos(screen_width),
+                    };
+                    menu.set_cursor_pos(cursor_pos);
+                    menu.update_working_details(
+                        &mut self.editor,
+                        self.completer.as_mut(),
+                        self.history.as_ref(),
+                        &self.painter,
+                    );
                 }
             }
         }
 
+        self.editor.get_buffer() != buffer_before
+            || self.editor.insertion_point() != cursor_before
+            || self.editor.get_selection() != selection_before
+    }
+
+    /// Draws `lines`, with the menu that is shown, and keeps what mouse clicks
+    /// are mapped with. `cursor` is where the cursor is in the buffer.
+    fn paint_lines(
+        &mut self,
+        prompt: &dyn Prompt,
+        lines: &PromptLines,
+        cursor: usize,
+        use_ansi_coloring: bool,
+    ) -> Result<()> {
         let menu = self.menus.iter().find(|menu| menu.is_visible());
 
         self.painter.repaint_buffer(
             prompt,
-            &lines,
+            lines,
             self.prompt_edit_mode(),
             menu,
             use_ansi_coloring,
@@ -3821,10 +3926,11 @@ impl Reedline {
         self.last_render_snapshot = match &self.painter.last_layout {
             Some(layout) if self.mouse_click_mode.is_enabled() => {
                 let buffer = self.editor.get_buffer();
-                let (raw_before, raw_after) = buffer.split_at(cursor_position_in_buffer);
+                let split_at = crate::menu_functions::floor_char_boundary(buffer, cursor);
+                let (raw_before, raw_after) = buffer.split_at(split_at);
                 Some(
                     self.painter
-                        .render_snapshot(&lines, menu, raw_before, raw_after, layout),
+                        .render_snapshot(lines, menu, raw_before, raw_after, layout),
                 )
             }
             _ => None,
@@ -11506,7 +11612,6 @@ mod tests {
         assert_eq!(rl.current_buffer_contents(), "settled-item");
     }
 
-
     struct PanelFixedWords;
 
     impl Completer for PanelFixedWords {
@@ -11735,5 +11840,160 @@ mod tests {
             "menu stays open showing why the lone item is disabled"
         );
         assert_eq!(rl.current_buffer_contents(), "--b");
+    }
+
+    #[rstest]
+    fn repaint_recomputes_virtual_text_and_snapshot_after_menu_mutates_multibyte_buffer(
+        #[values(false, true)] frame: bool,
+    ) {
+        struct EchoStatusLine;
+        impl StatusLine for EchoStatusLine {
+            fn status(&mut self, line: &str, pos: usize, _cols: u16, _color: bool) -> String {
+                format!("STATUS<{line}@{pos}>")
+            }
+        }
+
+        struct EchoHinter(String);
+        impl Hinter for EchoHinter {
+            fn handle(
+                &mut self,
+                line: &str,
+                pos: usize,
+                _history: &dyn History,
+                _use_ansi_coloring: bool,
+                _cwd: &str,
+            ) -> String {
+                self.0 = format!("_HINT<{line}@{pos}>");
+                self.0.clone()
+            }
+            fn complete_hint(&self) -> String {
+                self.0.clone()
+            }
+            fn next_hint_token(&self) -> String {
+                self.0.clone()
+            }
+        }
+
+        struct MutatingMenu {
+            settings: crate::MenuSettings,
+            active: bool,
+            pending_splice: bool,
+            values: Vec<Suggestion>,
+        }
+        impl Menu for MutatingMenu {
+            fn settings(&self) -> &crate::MenuSettings {
+                &self.settings
+            }
+            fn is_active(&self) -> bool {
+                self.active
+            }
+            fn set_active(&mut self, active: bool) {
+                self.active = active;
+            }
+            fn clear_input(&mut self) {}
+            fn menu_event(&mut self, event: MenuEvent) {
+                self.handle_menu_event(&event);
+                if matches!(event, MenuEvent::Activate(_)) {
+                    self.pending_splice = true;
+                }
+            }
+            fn can_quick_complete(&self) -> bool {
+                false
+            }
+            fn can_partially_complete(
+                &mut self,
+                _updated: bool,
+                _editor: &mut Editor,
+                _completer: &mut dyn Completer,
+            ) -> bool {
+                false
+            }
+            fn update_values(&mut self, _editor: &mut Editor, _completer: &mut dyn Completer) {}
+            fn reset_position(&mut self) {}
+            fn update_working_details(
+                &mut self,
+                editor: &mut Editor,
+                _completer: &mut dyn Completer,
+                _painter: &Painter,
+            ) {
+                if std::mem::take(&mut self.pending_splice) {
+                    // Shrink a long multibyte CJK buffer down to 2-byte UTF-8 `"é"` and
+                    // place the cursor at byte 0; without recomputing `buffer_paint`,
+                    // `buffer.split_at(old_cursor)` panics out-of-bounds and `lines` /
+                    // `status_line` / `hint` paint stale pre-menu text.
+                    let mut lb = LineBuffer::new();
+                    lb.set_buffer("é".to_string());
+                    lb.set_insertion_point(0);
+                    editor.set_line_buffer(lb, UndoBehavior::CreateUndoPoint);
+                    // Deactivate so the recomputed virtual hint is also visible immediately.
+                    self.active = false;
+                }
+            }
+            fn replace_in_buffer(&self, _editor: &mut Editor) {}
+            fn menu_required_lines(&self, _cols: u16) -> u16 {
+                1
+            }
+            fn menu_string(&self, _avail: u16, _ansi: bool) -> String {
+                String::from("mutating-menu")
+            }
+            fn min_rows(&self) -> u16 {
+                1
+            }
+            fn get_values(&self) -> &[Suggestion] {
+                &self.values
+            }
+        }
+
+        let prompt = status_prompt();
+        let mut rl = Reedline::create()
+            .with_ansi_colors(false)
+            .with_frame_painter(frame)
+            .with_mouse_click(MouseClickMode::Enabled)
+            .with_status_line(Box::new(EchoStatusLine))
+            .with_hinter(Box::new(EchoHinter(String::new())))
+            .with_menu(ReedlineMenu::HistoryMenu(Box::new(MutatingMenu {
+                settings: crate::MenuSettings::default().with_name("mutator"),
+                active: false,
+                pending_splice: false,
+                values: vec![Suggestion {
+                    value: "é".into(),
+                    ..Suggestion::default()
+                }],
+            })));
+        rl.painter = Painter::new(W::screen(60, 10));
+        rl.painter.set_paints_frames(frame);
+        rl.painter.handle_resize(60, 10);
+        rl.painter.force_prompt_anchored_for_test(0);
+
+        // Initial buffer is 23 bytes of ASCII + CJK, cursor at byte 23 (`> "é".len()`).
+        rl.run_edit_commands(&[EditCommand::InsertString("echo 日本語テスト".into())]);
+        assert_eq!(rl.current_insertion_point(), 23);
+
+        rl.handle_event(&prompt, ReedlineEvent::Menu("mutator".into()))
+            .unwrap();
+        // Must NOT panic in `buffer.split_at` and MUST paint post-menu-update virtual text!
+        rl.repaint(&prompt).unwrap();
+
+        let screen = rl.painter.screen_rows_for_test().join("\n");
+        assert!(
+            !screen.contains("日本語"),
+            "stale pre-menu buffer text remained on screen:\n{screen}"
+        );
+        assert!(
+            screen.contains("STATUS<é@0>"),
+            "status line was not recomputed after menu mutated editor:\n{screen}"
+        );
+        assert!(
+            screen.contains("_HINT<é@0>"),
+            "virtual hint was not recomputed after menu mutated editor:\n{screen}"
+        );
+        if !frame {
+            let snap = rl
+                .last_render_snapshot
+                .as_ref()
+                .expect("streaming painter snapshot recorded");
+            assert_eq!(snap.before_cursor, "");
+            assert_eq!(snap.after_cursor, "é");
+        }
     }
 }

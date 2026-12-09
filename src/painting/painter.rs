@@ -2891,7 +2891,7 @@ impl Painter {
 }
 
 mod frame;
-pub(crate) use frame::FrameClick;
+pub(crate) use frame::{BlockUnderMenu, FrameClick};
 #[cfg(test)]
 mod screen_tests;
 
