@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     menu::{InputMode, MenuSettings, OutputMode},
     painting::{escape_control, escape_control_keep_sgr, sgr_len, Painter},
-    CompletionOrigin, CompletionResult, Editor, Partial, Span, Suggestion, Suggestions,
+    CompletionOrigin, CompletionResult, Edit, Editor, LineBuffer, Span, Suggestion, Suggestions,
     UndoBehavior,
 };
 
@@ -254,7 +254,7 @@ pub struct CompletionDisplay {
     /// Width of the longest suggestion in `values`.
     pub longest_suggestion: usize,
     /// Completer-supplied partial (None = use derivation)
-    partial: Option<Partial>,
+    partial: Option<Edit>,
     /// Buffer/cursor for span validation
     computed_for: CompletionOrigin,
     /// The current spans were extended over an automatically inserted prefix.
@@ -290,7 +290,7 @@ impl CompletionDisplay {
     /// Adopt suggestions and measure display metrics
     fn new(
         values: Suggestions,
-        partial: Option<Partial>,
+        partial: Option<Edit>,
         base_ranges: &[Range<usize>],
         computed_for: CompletionOrigin,
     ) -> Self {
@@ -355,7 +355,7 @@ impl CompletionDisplay {
             .is_some_and(|partial| apply_partial(&partial, editor))
     }
 
-    fn partial_for(&self, editor: &Editor) -> Option<Cow<'_, Partial>> {
+    fn partial_for(&self, editor: &Editor) -> Option<Cow<'_, Edit>> {
         if !self.is_current(editor) {
             return None;
         }
@@ -382,10 +382,10 @@ impl CompletionDisplay {
                 .get_buffer()
                 .get(partial.span.start..partial.span.end)
                 .is_some_and(|base| {
-                    base == self.shortest_base_string && partial.insert.len() > base.len()
+                    base == self.shortest_base_string && partial.text.len() > base.len()
                 })
             && self.values.iter().all(|value| {
-                value.span == partial.span && value.value.starts_with(&partial.insert)
+                value.span == partial.span && value.value.starts_with(&partial.text)
             });
         if !apply_partial(&partial, editor) {
             return CommonPrefix::Unchanged;
@@ -394,7 +394,7 @@ impl CompletionDisplay {
             return CommonPrefix::Inserted;
         }
         let span = Span::new(partial.span.start, editor.insertion_point());
-        self.shortest_base_string = partial.into_owned().insert;
+        self.shortest_base_string = partial.into_owned().text;
         for value in Arc::make_mut(&mut self.values) {
             value.span = span;
         }
@@ -541,7 +541,7 @@ fn mark_run(run: &str, marks: &[Range<usize>], first: usize, moved: &mut Vec<usi
 /// `foo rebase` for `foo re`. Each one is read as the text it leaves between the
 /// earliest span start and the latest span end, so the prefix keeps only what every
 /// suggestion agrees on: here `foo `, which doesn't extend `foo re`.
-fn derive_common_prefix(line: &str, suggestions: &[Suggestion]) -> Option<Partial> {
+fn derive_common_prefix(line: &str, suggestions: &[Suggestion]) -> Option<Edit> {
     // Snapped to char boundaries, so slicing `line` with them can't panic
     let bounds = |span: Span| {
         let end = floor_char_boundary(line, span.end);
@@ -578,38 +578,74 @@ fn derive_common_prefix(line: &str, suggestions: &[Suggestion]) -> Option<Partia
             .as_str()
             .to_lowercase()
             .contains(&entered.to_lowercase());
-    extends.then_some(Partial {
+    extends.then_some(Edit {
         span: Span::new(start, end),
-        insert,
+        text: insert,
     })
 }
 
 /// Apply partial to buffer. No-op if buffer already matches
-fn apply_partial(partial: &Partial, editor: &mut Editor) -> bool {
+fn apply_partial(partial: &Edit, editor: &mut Editor) -> bool {
     let buffer = editor.get_buffer();
     let end = floor_char_boundary(buffer, partial.span.end);
     let start = floor_char_boundary(buffer, partial.span.start).min(end);
-    if buffer[start..end] == partial.insert {
+    if buffer[start..end] == partial.text {
         return false;
     }
-    commit_buffer_replacement(editor, start, end, &partial.insert);
+    let edit = Edit {
+        span: Span::new(start, end),
+        text: partial.text.clone(),
+    };
+    let mut line_buffer = std::mem::take(editor.line_buffer_mut());
+    let cursor = edit.carry(line_buffer.cursor().head());
+    make(&edit, cursor, &mut line_buffer);
+    editor.set_line_buffer(line_buffer, UndoBehavior::CreateUndoPoint);
     true
 }
 
-/// Apply string replacement to line buffer
-fn commit_buffer_replacement(editor: &mut Editor, start: usize, end: usize, replacement: &str) {
-    // Use cursor head, clear selection
-    let mut line_buffer = std::mem::take(editor.line_buffer_mut());
-    let head = line_buffer.cursor().head();
-
-    line_buffer.replace_range(start..end, replacement);
+/// Makes `edit` in `line_buffer` and leaves the cursor at `cursor`, with nothing selected.
+fn make(edit: &Edit, cursor: usize, line_buffer: &mut LineBuffer) {
+    line_buffer.replace_range(edit.span.start..edit.span.end, &edit.text);
     line_buffer.clear_selection();
-    line_buffer.set_insertion_point(
-        head.saturating_add(replacement.len())
-            .saturating_sub(end - start),
-    );
+    line_buffer.set_insertion_point(cursor);
+}
 
-    editor.set_line_buffer(line_buffer, UndoBehavior::CreateUndoPoint);
+/// What taking `suggestion` does to `buffer`, and where it leaves a cursor that was at `head`:
+/// where the edit [carries](Edit::carry) it.
+pub fn taking(
+    suggestion: &Suggestion,
+    buffer: &str,
+    head: usize,
+    output_mode: Option<OutputMode>,
+) -> (Edit, usize) {
+    let span = suggestion.span;
+    let (raw_start, raw_end) = match output_mode {
+        Some(OutputMode::FullBuffer) => (0, buffer.len()),
+        Some(OutputMode::ExtendToEnd) => (span.start, buffer.len()),
+        Some(OutputMode::SuggestedSpan) | None => (span.start, span.end),
+    };
+    let end = floor_char_boundary(buffer, raw_end);
+    let start = floor_char_boundary(buffer, raw_start).min(end);
+    let span = Span::new(start, end);
+
+    let mut text = suggestion.value.clone();
+    if suggestion.append_whitespace {
+        text.push(' ');
+    }
+    let edit = Edit { span, text };
+    let cursor = edit.carry(head);
+    (edit, cursor)
+}
+
+/// Apply `suggestion` onto an in-flight `LineBuffer` according to `output_mode`.
+fn replace_in_line_buffer(
+    line_buffer: &mut LineBuffer,
+    head: usize,
+    suggestion: &Suggestion,
+    output_mode: Option<OutputMode>,
+) {
+    let (edit, cursor) = taking(suggestion, line_buffer.get_buffer(), head, output_mode);
+    make(&edit, cursor, line_buffer);
 }
 
 /// Helper to accept a completion suggestion and edit the buffer
@@ -618,31 +654,13 @@ pub fn replace_in_buffer(
     editor: &mut Editor,
     output_mode: Option<OutputMode>,
 ) {
-    let Some(Suggestion {
-        mut value,
-        span,
-        append_whitespace,
-        ..
-    }) = value
-    else {
+    let Some(suggestion) = value else {
         return;
     };
-
-    let buffer = editor.get_buffer();
-    let (raw_start, raw_end) = match output_mode {
-        Some(OutputMode::FullBuffer) => (0, buffer.len()),
-        Some(OutputMode::ExtendToEnd) => (span.start, buffer.len()),
-        Some(OutputMode::SuggestedSpan) | None => (span.start, span.end),
-    };
-
-    let end = floor_char_boundary(buffer, raw_end);
-    let start = floor_char_boundary(buffer, raw_start).min(end);
-
-    if append_whitespace {
-        value.push(' ');
-    }
-
-    commit_buffer_replacement(editor, start, end, &value);
+    let mut line_buffer = std::mem::take(editor.line_buffer_mut());
+    let head = line_buffer.cursor().head();
+    replace_in_line_buffer(&mut line_buffer, head, &suggestion, output_mode);
+    editor.set_line_buffer(line_buffer, UndoBehavior::CreateUndoPoint);
 }
 
 #[derive(Debug, PartialEq)]
@@ -1236,7 +1254,7 @@ mod tests {
 
         match expected {
             0 => assert!(partial.is_none()),
-            len => assert_eq!(partial.unwrap().insert.len(), len),
+            len => assert_eq!(partial.unwrap().text.len(), len),
         }
     }
 
@@ -1404,7 +1422,7 @@ mod tests {
         assert_eq!(editor.get_buffer(), expected);
     }
 
-    /// Verifies fallback to built-in derivation without completer-supplied Partial
+    /// Verifies fallback to built-in derivation without a completer-supplied partial
     #[test]
     fn common_prefix_falls_back_to_derivation_without_a_completer_supplied_partial() {
         let mut editor = editor_with("ab");
@@ -1451,6 +1469,12 @@ mod tests {
     #[case("foobar baz", 6, "foobleh baz", 7, "bleh", 3, 6)]
     #[case("foobar baz", 6, "foo baz", 3, "", 3, 6)]
     #[case("foobar baz", 10, "foobleh", 7, "bleh", 3, 1000)]
+    // A cursor inside what is replaced is left after the replacement, and one before it stays.
+    #[case("foobar baz", 4, "foobleh baz", 7, "bleh", 3, 6)]
+    #[case("foobar baz", 3, "foobleh baz", 7, "bleh", 3, 6)]
+    #[case("foobar baz", 1, "foobleh baz", 1, "bleh", 3, 6)]
+    // One after it keeps its place in what follows.
+    #[case("foobar baz", 9, "foobleh baz", 10, "bleh", 3, 6)]
     fn test_replace_in_buffer(
         #[case] orig_buffer: &str,
         #[case] orig_insertion_point: usize,

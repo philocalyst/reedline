@@ -59,16 +59,27 @@ impl CompletionOrigin {
     }
 }
 
-/// Longest common prefix extension computed by the completer.
-///
-/// When present, reedline splices `insert` over `span` verbatim.
-/// Absent — reedline uses its own LCP derivation.
+/// A replacement of part of the line: what taking a [`Suggestion`] does to it, and what a
+/// completer writes for the part that all of its suggestions share.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Partial {
-    /// Buffer range to replace.
+pub struct Edit {
+    /// The bytes of the line that are replaced.
     pub span: Span,
-    /// Text to splice in.
-    pub insert: String,
+    /// What replaces them.
+    pub text: String,
+}
+
+impl Edit {
+    /// Where a cursor that was at `position` is once the edit is made: where it was when it was
+    /// before what is replaced, after the new text when it was inside, and as far from the end
+    /// of the line as it was when it was after.
+    pub fn carry(&self, position: usize) -> usize {
+        if position < self.span.start {
+            position
+        } else {
+            self.span.start + self.text.len() + position.saturating_sub(self.span.end)
+        }
+    }
 }
 
 /// Outcome of a [`Completer::complete`] request.
@@ -78,8 +89,8 @@ pub enum CompletionResult {
     Fresh {
         /// The suggestions.
         suggestions: Suggestions,
-        /// Partial completion prefix.
-        partial: Option<Partial>,
+        /// What all of the suggestions share, when the completer says so itself.
+        partial: Option<Edit>,
     },
     /// Best-effort results while computation is in flight.
     Stale {
@@ -87,8 +98,8 @@ pub enum CompletionResult {
         suggestions: Suggestions,
         /// Buffer/cursor these were computed against.
         origin: CompletionOrigin,
-        /// Partial completion prefix.
-        partial: Option<Partial>,
+        /// What all of the suggestions share, when the completer says so itself.
+        partial: Option<Edit>,
     },
     /// No results yet; computation in progress.
     Pending,
@@ -117,7 +128,7 @@ impl CompletionResult {
     }
 
     /// Attach a partial completion prefix.
-    pub fn with_partial(mut self, partial: Option<Partial>) -> Self {
+    pub fn with_partial(mut self, partial: Option<Edit>) -> Self {
         match &mut self {
             Self::Fresh { partial: slot, .. } | Self::Stale { partial: slot, .. } => {
                 *slot = partial;
@@ -137,7 +148,7 @@ impl CompletionResult {
     }
 
     /// The completer-supplied partial completion, if any.
-    pub fn partial(&self) -> Option<&Partial> {
+    pub fn partial(&self) -> Option<&Edit> {
         match self {
             CompletionResult::Fresh { partial, .. } | CompletionResult::Stale { partial, .. } => {
                 partial.as_ref()

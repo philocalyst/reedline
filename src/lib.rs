@@ -320,8 +320,8 @@ pub use highlighter::{AbbrExpandContext, ExampleHighlighter, Highlighter, Simple
 
 mod completion;
 pub use completion::{
-    Completer, CompletionOrigin, CompletionResult, CompletionStatus, DefaultCompleter, Partial,
-    Span, Suggestion, Suggestions,
+    Completer, CompletionOrigin, CompletionResult, CompletionStatus, DefaultCompleter, Edit, Span,
+    Suggestion, Suggestions,
 };
 
 mod hinter;
