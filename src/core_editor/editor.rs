@@ -23,6 +23,19 @@ use std::ops::{DerefMut, Range};
 /// overflows.
 const MAX_PASTE_COUNT: usize = u16::MAX as usize;
 
+/// The brackets, then the quotes. `AnyPair` searches all of them.
+const ANY_PAIRS: &[(char, char)] = &[
+    ('(', ')'),
+    ('[', ']'),
+    ('{', '}'),
+    ('<', '>'),
+    ('\'', '\''),
+    ('"', '"'),
+    ('`', '`'),
+];
+pub(super) const BRACKET_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).0;
+const QUOTE_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).1;
+
 /// Stateful editor executing changes to the underlying [`LineBuffer`]
 ///
 /// In comparison to the state-less [`LineBuffer`] the [`Editor`] keeps track of
@@ -1898,6 +1911,13 @@ impl Editor {
         matching_pair_group: &[(char, char)],
         check_next: bool,
     ) -> Option<Range<usize>> {
+        let scoped = |pair_range: Range<usize>| match text_object_scope {
+            TextObjectScope::Inner => Some(pair_range),
+            TextObjectScope::Around => self.expand_range_to_include_pair(pair_range),
+        };
+        if let Some(selection) = self.selection_wider_than_the_caret() {
+            return self.pair_around_selection(selection, matching_pair_group, scoped);
+        }
         self.line_buffer
             .range_inside_current_pair_in_group(matching_pair_group)
             .or_else(|| {
@@ -1908,10 +1928,45 @@ impl Editor {
                     None
                 }
             })
-            .and_then(|pair_range| match text_object_scope {
-                TextObjectScope::Inner => Some(pair_range),
-                TextObjectScope::Around => self.expand_range_to_include_pair(pair_range),
-            })
+            .and_then(scoped)
+    }
+
+    /// The selection, when it covers more than the grapheme under a block
+    /// caret.
+    fn selection_wider_than_the_caret(&self) -> Option<Range<usize>> {
+        let cursor = self.line_buffer.cursor();
+        let caret = self.line_buffer.insertion_point();
+        let caret_block = caret..self.line_buffer.grapheme_right_index_from_pos(caret);
+        (!cursor.is_empty() && cursor.to_range() != caret_block).then(|| cursor.to_range())
+    }
+
+    /// The innermost pair, as `scoped` makes it, that holds more than
+    /// `selection`. A pair the selection already covers is stepped out of,
+    /// so that selecting a pair again grows the selection to the next one
+    /// around it, as helix and vim visual mode do.
+    fn pair_around_selection(
+        &self,
+        selection: Range<usize>,
+        matching_pair_group: &[(char, char)],
+        scoped: impl Fn(Range<usize>) -> Option<Range<usize>>,
+    ) -> Option<Range<usize>> {
+        let mut from = self.line_buffer.insertion_point();
+        while let Some(inside) = self
+            .line_buffer
+            .range_inside_pair_in_group_at(from, matching_pair_group)
+        {
+            let range = scoped(inside.clone())?;
+            if range.start <= selection.start && selection.end <= range.end && range != selection {
+                return Some(range);
+            }
+            // Past this pair's closing delimiter, inside the one around it.
+            let past = self.line_buffer.grapheme_right_index_from_pos(inside.end);
+            if past <= from {
+                return None;
+            }
+            from = past;
+        }
+        None
     }
 
     /// Returns `Some(Range<usize>)` for range inside brackets (`()`, `[]`, `{}`)
@@ -1930,7 +1985,6 @@ impl Editor {
         brackets_type: TextObjectBracket,
         check_next: bool,
     ) -> Option<Range<usize>> {
-        const BRACKET_PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
         let pairs = match brackets_type {
             TextObjectBracket::Parenthesis => &BRACKET_PAIRS[0..1],
             TextObjectBracket::SquareBracket => &BRACKET_PAIRS[1..2],
@@ -1958,7 +2012,6 @@ impl Editor {
         quote_type: TextObjectQuote,
         check_next: bool,
     ) -> Option<Range<usize>> {
-        const QUOTE_PAIRS: &[(char, char)] = &[('\'', '\''), ('"', '"'), ('`', '`')];
         let pairs = match quote_type {
             TextObjectQuote::SingleQuote => &QUOTE_PAIRS[0..1],
             TextObjectQuote::DoubleQuote => &QUOTE_PAIRS[1..2],
@@ -1986,7 +2039,33 @@ impl Editor {
                 &[(left, right)],
                 text_object.check_next,
             ),
+            TextObjectType::AnyPair => self.matching_pair_group_text_object_range(
+                text_object.scope,
+                ANY_PAIRS,
+                text_object.check_next,
+            ),
         }
+    }
+
+    /// The range inside the pair around the cursor and the byte lengths of its
+    /// two delimiters, or `None` for a word. The lengths come from the buffer,
+    /// since `AnyPair` and the `All` groups only know which pair they matched
+    /// once it is found.
+    fn surrounding_pair(
+        &self,
+        text_object: TextObjectType,
+    ) -> Option<(Range<usize>, usize, usize)> {
+        if !text_object.is_pair() {
+            return None;
+        }
+        let inner = self.text_object_range(TextObject {
+            scope: TextObjectScope::Inner,
+            object_type: text_object,
+            check_next: false,
+        })?;
+        let outer = self.expand_range_to_include_pair(inner.clone())?;
+        let (left_len, right_len) = (inner.start - outer.start, outer.end - inner.end);
+        Some((inner, left_len, right_len))
     }
 
     fn cut_text_object(&mut self, text_object: TextObject) {
@@ -2018,22 +2097,27 @@ impl Editor {
     }
 
     fn remove_text_object(&mut self, text_object: TextObjectType) {
-        let Some((left_len, right_len)) = text_object
-            .to_chars()
-            .map(|(l, r)| (l.len_utf8(), r.len_utf8()))
-        else {
-            return;
-        };
         let cursor = self.line_buffer.cursor();
-        self.line_buffer.set_cursor(Cursor::point(cursor.head()));
-        let Some(range) = self.text_object_range(TextObject {
-            scope: TextObjectScope::Inner,
-            object_type: text_object,
-            check_next: false,
-        }) else {
+        // Searched from the caret, as selecting the pair is: the head of a
+        // block caret is past the grapheme it covers.
+        self.line_buffer
+            .set_cursor(Cursor::point(self.line_buffer.insertion_point()));
+        let Some((range, left_len, right_len)) = self.surrounding_pair(text_object) else {
             self.line_buffer.set_cursor(cursor);
             return;
         };
+        self.remove_pair_at(cursor, range, left_len, right_len);
+    }
+
+    /// Deletes the delimiters around `range`, the inside of a pair, and keeps
+    /// `cursor` on the same text.
+    fn remove_pair_at(
+        &mut self,
+        cursor: Cursor,
+        range: Range<usize>,
+        left_len: usize,
+        right_len: usize,
+    ) {
         let range = range.start - left_len..range.end;
         self.line_buffer
             .clear_range(range.end..range.end + right_len);
@@ -2058,27 +2142,24 @@ impl Editor {
         self.place(new_cursor);
     }
     fn replace_text_object(&mut self, old: TextObjectType, new: TextObjectType) {
-        let Some((old_left_len, old_right_len)) =
-            old.to_chars().map(|(l, r)| (l.len_utf8(), r.len_utf8()))
-        else {
-            return;
-        };
         let Some((new_left_len, new_right_len)) =
             new.to_chars().map(|(l, r)| (l.len_utf8(), r.len_utf8()))
         else {
             return;
         };
         let cursor = self.line_buffer.cursor();
-        self.line_buffer.set_cursor(Cursor::point(cursor.head()));
-        let Some(range) = self.text_object_range(TextObject {
-            scope: TextObjectScope::Inner,
-            object_type: old,
-            check_next: false,
-        }) else {
+        self.line_buffer
+            .set_cursor(Cursor::point(self.line_buffer.insertion_point()));
+        let Some((range, old_left_len, old_right_len)) = self.surrounding_pair(old) else {
             self.line_buffer.set_cursor(cursor);
             return;
         };
-        self.remove_text_object(old);
+        self.remove_pair_at(
+            Cursor::point(cursor.head()),
+            range.clone(),
+            old_left_len,
+            old_right_len,
+        );
         self.line_buffer.set_cursor(Cursor::new(
             range.start - old_left_len,
             range.end - old_left_len,
@@ -3946,7 +4027,7 @@ mod test {
         use super::*;
         #[test]
         fn test_cut_selection_system() {
-            let mut editor = editor_with("This is a test!");
+            let mut editor = with_local_system_clipboard(editor_with("This is a test!"), "");
             // Build the whole-buffer selection head-first: under the unified
             // Cursor model, anchoring where the head already sits makes an empty
             // cursor that the next head move would collapse, so move the head to
@@ -3961,7 +4042,7 @@ mod test {
         #[test]
         fn test_copypaste_selection_system() {
             let s = "This is a test!";
-            let mut editor = editor_with(s);
+            let mut editor = with_local_system_clipboard(editor_with(s), "");
             // Head-first selection build; see `test_cut_selection_system`.
             editor.line_buffer.set_insertion_point(0);
             editor
@@ -5016,7 +5097,7 @@ mod test {
     #[case(r#"foo "content"bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "foo \"\"bar", 5, "content")] // jump to non-empty quotes
     // Cursor between pairs should jump to next pair
     #[case(r#"(first) (second)"#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "(first) ()", 9, "second")] // between brackets
-    #[case(r#""first" "second""#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "\"first\"\"second\"", 7, " ")] // between quotes
+    #[case(r#""first" "second""#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "\"first\" \"\"", 9, "second")] // on a string's opening quote
     // Around scope should include the pair characters
     #[case(r#"foo (bar)"#, 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "foo ", 4, "(bar)")] // around includes parentheses
     #[case(r#"foo "bar""#, 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "foo ", 4, "\"bar\"")] // around includes quotes
@@ -5109,7 +5190,7 @@ mod test {
     #[case(r#"foo"bar"baz"#, 2, TextObjectScope::Around, TextObjectQuote::All, Some(3..8))] // around next quotes
     #[case(r#"foo""bar"#, 4, TextObjectScope::Around, TextObjectQuote::All, Some(3..5))] // around empty quotes
     #[case(r#"foo""bar"#, 1, TextObjectScope::Around, TextObjectQuote::All, Some(3..5))] // around empty quotes
-    #[case(r#""nested"inner"outer""#, 8, TextObjectScope::Around, TextObjectQuote::All, Some(7..14))] // nested around includes delimiters
+    #[case(r#""nested"inner"outer""#, 8, TextObjectScope::Around, TextObjectQuote::All, Some(13..20))] // between two strings, the next one: the quotes around `inner` belong to two strings
     #[case(r#"start"nested'inner'outer""#, 2, TextObjectScope::Around, TextObjectQuote::All, Some(5..25))] // Next outer nested pair
     #[case(
         "no quotes here",
@@ -5581,6 +5662,68 @@ mod test {
         assert_eq!(result, expected_output);
     }
 
+    #[rstest]
+    #[case("f(a, \"b c\")", 7, TextObjectScope::Inner, "b c")] // quote inside brackets
+    #[case("f(a, \"b c\")", 3, TextObjectScope::Inner, "a, \"b c\"")] // brackets only
+    #[case("\"x (y) z\"", 4, TextObjectScope::Inner, "y")] // brackets inside quotes
+    #[case("\"x (y) z\"", 1, TextObjectScope::Around, "\"x (y) z\"")] // quotes only
+    #[case("{[a]}", 2, TextObjectScope::Around, "[a]")] // mixed brackets
+    fn test_select_any_pair(
+        #[case] input: &str,
+        #[case] head: usize,
+        #[case] scope: TextObjectScope,
+        #[case] expected_selection: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(Cursor::point(head));
+        editor.run_edit_command(&EditCommand::SelectTextObject(TextObject {
+            scope,
+            object_type: TextObjectType::AnyPair,
+            check_next: false,
+        }));
+        let cursor = editor.line_buffer().cursor();
+        assert_eq!(&input[cursor.anchor()..cursor.head()], expected_selection);
+    }
+
+    #[rstest]
+    #[case("f(a, \"b c\")", 7, TextObjectType::AnyPair, "f(a, b c)")]
+    #[case("f(a, \"b c\")", 3, TextObjectType::AnyPair, "fa, \"b c\"")]
+    #[case("{[a]}", 2, TextObjectType::AnyPair, "{a}")]
+    #[case("{[a]}", 2, TextObjectType::Brackets(TextObjectBracket::All), "{a}")]
+    #[case("'a \"b\"'", 4, TextObjectType::Quotes(TextObjectQuote::All), "'a b'")]
+    #[case("abc", 1, TextObjectType::AnyPair, "abc")]
+    fn test_remove_found_pair(
+        #[case] input: &str,
+        #[case] head: usize,
+        #[case] object_type: TextObjectType,
+        #[case] expected_output: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(Cursor::point(head));
+        editor.run_edit_command(&EditCommand::RemoveTextObject {
+            text_object: object_type,
+        });
+        assert_eq!(editor.get_buffer(), expected_output);
+    }
+
+    #[rstest]
+    #[case("f(a, \"b c\")", 7, "f(a, [b c])")]
+    #[case("f(a, \"b c\")", 3, "f[a, \"b c\"]")]
+    #[case("abc", 1, "abc")]
+    fn test_replace_any_pair(
+        #[case] input: &str,
+        #[case] head: usize,
+        #[case] expected_output: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(Cursor::point(head));
+        editor.run_edit_command(&EditCommand::ReplaceTextObject {
+            old: TextObjectType::AnyPair,
+            new: TextObjectType::Brackets(TextObjectBracket::SquareBracket),
+        });
+        assert_eq!(editor.get_buffer(), expected_output);
+    }
+
     #[allow(clippy::identity_op)]
     #[test]
     fn test_custom_pair_unicode_safety() {
@@ -5989,6 +6132,16 @@ mod test {
             editor.move_to_position(1, false);
             editor.run_edit_command(&EditCommand::Move(MotionTarget::LineStartNonBlank));
             assert_eq!(editor.insertion_point(), 1);
+        }
+
+        // --- `mm` (goto matching bracket) ---
+
+        #[test]
+        fn helix_extend_matching_bracket_covers_both_brackets() {
+            let mut editor = helix_select_editor("f(a)b");
+            editor.move_to_position(1, false);
+            editor.run_edit_command(&EditCommand::Extend(MotionTarget::MatchingBracket));
+            assert_eq!(editor.get_selection(), Some((1, 4)));
         }
 
         // --- operations that keep the selection ---

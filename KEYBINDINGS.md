@@ -135,7 +135,7 @@ Reedline's default when no edit mode is configured. All four
 | `Ctrl-y` | Paste the cut buffer before the cursor. An empty cut buffer pastes nothing and leaves a selection as it is |
 | `Ctrl-t` | Swap the two graphemes around the cursor |
 | `Ctrl-z` | Undo |
-| `Ctrl-g` | Redo |
+| `Ctrl-g` | Close an open menu, giving back the line it changed; otherwise redo |
 | `Alt-u` | Uppercase the whole word under the cursor |
 | `Alt-l` | Lowercase the whole word under the cursor |
 | `Alt-c` | Capitalize the whole word under the cursor |
@@ -170,7 +170,7 @@ All four [common sets](#common-bindings), plus:
 | Key | Action |
 | --- | --- |
 | `Enter` | Submit the input, or insert a newline if it is incomplete |
-| `Esc` | Switch to normal mode, stepping the cursor back onto the last typed grapheme |
+| `Esc` | Close an open menu and stay in insert; otherwise switch to normal mode, stepping the cursor back onto the last typed grapheme |
 
 The cut and case commands are not bound here: `Ctrl-k`, `Ctrl-u`, `Ctrl-y`,
 `Ctrl-t`, `Alt-d`, `Alt-u`, `Alt-l` and `Alt-c` belong to Emacs mode. Being
@@ -337,7 +337,7 @@ All four [common sets](#common-bindings), plus:
 | Key | Action |
 | --- | --- |
 | `Enter` | Submit the input, or insert a newline if it is incomplete |
-| `Esc` | Switch to normal mode |
+| `Esc` | Close an open menu and stay in insert; otherwise switch to normal mode |
 
 ### Normal and select mode
 
@@ -432,7 +432,25 @@ Each returns to normal mode. A count goes before the `Space`: `3 Space p`
 pastes three copies. Reedline has a single selection, so upstream's `Space y`
 (all selections) and `Space Y` (main selection) are the same command.
 
+#### Match
+
+| Key | Action |
+| --- | --- |
+| `mi<object>` | Select inside a text object |
+| `ma<object>` | Select around a text object |
+| `ms<pair>` | Surround the selection with a pair |
+| `md<pair>` | Delete the nearest surrounding pair |
+| `mr<old><new>` | Replace the nearest surrounding pair with another |
+| `mm` | Go to the bracket matching the one under the cursor; extends in select mode |
+
+An object is `w` or `W` for a word, or a pair: either bracket of `()`, `[]`,
+`{}` and `<>`, a character that pairs with itself, such as `"`, `'` or `|`, or
+`m` for the closest bracket or quote pair around the cursor. `ms`, `md` and
+`mr` take a pair only, and `ms` reads `m` as a literal `m`.
+
 ### Not yet available
 
-`;`, `,`, `J`, `G`, `X`, `>`, `<`, the `/` `n` `N` search family, the `m` match
-mode and the multi-cursor commands.
+`;`, `,`, `J`, `G`, `X`, `>`, `<`, the `/` `n` `N` search family and the
+multi-cursor commands, so no match command works across several selections.
+Without a syntax tree `mm` acts only on a bracket under the cursor, not on the
+nearest pair around it.

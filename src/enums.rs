@@ -112,6 +112,9 @@ pub enum TextObjectType {
         /// right character of the pair
         right: char,
     },
+    /// The innermost bracket or quote pair around the cursor, whichever kind
+    /// it is (helix's `m` object)
+    AnyPair,
 }
 
 impl TextObjectType {
@@ -135,13 +138,23 @@ impl TextObjectType {
         }
     }
 
+    /// Whether the object is delimited by a pair of characters, known or
+    /// found in the buffer, as opposed to a word
+    pub(crate) fn is_pair(self) -> bool {
+        match self {
+            Self::Word | Self::BigWord => false,
+            Self::Brackets(_) | Self::Quotes(_) | Self::Pair { .. } | Self::AnyPair => true,
+        }
+    }
+
     /// Returns the pair of character if any is associated
     pub fn to_chars(self) -> Option<(char, char)> {
         match self {
             Self::Word
             | Self::BigWord
             | Self::Brackets(TextObjectBracket::All)
-            | Self::Quotes(TextObjectQuote::All) => None,
+            | Self::Quotes(TextObjectQuote::All)
+            | Self::AnyPair => None,
             Self::Brackets(TextObjectBracket::Parenthesis) => Some(('(', ')')),
             Self::Brackets(TextObjectBracket::SquareBracket) => Some(('[', ']')),
             Self::Brackets(TextObjectBracket::CurlyBracket) => Some(('{', '}')),
@@ -294,6 +307,10 @@ pub enum MotionTarget {
     /// A byte position, clamped into the buffer — measured from the buffer
     /// start, not a displacement from the cursor.
     Position(usize),
+    /// The bracket that pairs with the one under the cursor, counting nesting
+    /// (helix `mm`). Off a bracket, or on one without its partner, the motion
+    /// stays put.
+    MatchingBracket,
 }
 
 impl MotionTarget {
@@ -331,6 +348,7 @@ impl MotionTarget {
             // cursor, so callers resolve first and compare after.
             MotionTarget::Position(_) => None,
             MotionTarget::LineStartNonBlank => None,
+            MotionTarget::MatchingBracket => None,
         }
     }
 }
@@ -1311,6 +1329,16 @@ pub enum ReedlineEvent {
     /// the next event, and `Multiple` can follow it with an edit, e.g. a space that
     /// accepts the completion and keeps typing.
     MenuAccept,
+
+    /// Close the active menu without leaving the edit mode, as `Esc` does in vi
+    /// insert mode on top of switching to normal mode (zsh's `send-break`).
+    ///
+    /// When the menu put text in the line, a common prefix spliced in as it
+    /// opened, and the line is still as the menu left it, the line goes back to
+    /// what it was before the menu opened. Text typed while the menu was open
+    /// is kept. Inapplicable when no menu is active, so `UntilFound` falls
+    /// through to the next event.
+    MenuCancel,
 
     /// Next element in the menu
     MenuNext,
