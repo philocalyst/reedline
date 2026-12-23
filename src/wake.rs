@@ -22,8 +22,11 @@ pub struct Wake(Arc<AtomicBool>);
 impl Wake {
     /// Wakes the editor if it sleeps, or makes its next wait return at once.
     pub fn wake(&self) {
-        self.0.store(true, Ordering::Release);
-        input::interrupt();
+        // A wake that nobody has taken yet has done this already: the editor
+        // looks at the flag after each interrupt, and before it sleeps.
+        if !self.0.swap(true, Ordering::AcqRel) {
+            input::interrupt();
+        }
     }
 
     /// Whether a wake came that nobody has taken yet.
