@@ -30,7 +30,6 @@ const MIN_DESCRIPTION: usize = 4;
 const MAX_DETAIL_COL_WIDTH: usize = 24;
 const SCROLLOFF: usize = 2;
 const LOADING_TEXT: &str = "⟳ loading…";
-const EMPTY_TEXT: &str = "no completions";
 
 /// Framed preview content shown beside (or below) the [`PanelMenu`] list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -339,8 +338,7 @@ impl PanelMenu {
     }
 
     fn is_loading_empty(&self) -> bool {
-        self.get_values().is_empty()
-            && (self.state.session.awaiting_results() || self.state.session.provisional())
+        self.get_values().is_empty() && self.state.session.provisional()
     }
 
     /// Why the suggestion at `index` cannot be accepted, if it cannot.
@@ -544,13 +542,8 @@ impl PanelMenu {
         let (all_rows, values) = (self.rows_model(), self.get_values());
 
         if values.is_empty() {
-            let msg = if self.is_loading_empty() {
-                LOADING_TEXT
-            } else {
-                EMPTY_TEXT
-            };
             let inner = if framed {
-                (msg.width() + 2)
+                (LOADING_TEXT.width() + 2)
                     .max(MIN_LIST_INNER)
                     .min(screen_cols.saturating_sub(2).max(1))
             } else {
@@ -1065,6 +1058,9 @@ impl Menu for PanelMenu {
     fn results_are_provisional(&self) -> bool {
         self.state.session.provisional()
     }
+    fn is_visible(&self) -> bool {
+        self.is_active() && (!self.get_values().is_empty() || self.is_loading_empty())
+    }
     fn set_cursor_pos(&mut self, pos: (u16, u16)) {
         self.state.cursor_column = pos.0;
     }
@@ -1214,15 +1210,10 @@ impl Menu for PanelMenu {
 
         if !layout.framed {
             if values.is_empty() {
-                let text = if self.is_loading_empty() {
-                    LOADING_TEXT
-                } else {
-                    EMPTY_TEXT
-                };
                 let raw = if layout.list_inner > 3 {
-                    Cow::Owned(format!("  {text}"))
+                    Cow::Owned(format!("  {LOADING_TEXT}"))
                 } else {
-                    Cow::Borrowed(text)
+                    Cow::Borrowed(LOADING_TEXT)
                 };
                 let clipped = clip_text(&raw, layout.list_inner, false);
                 return paint(use_ansi_coloring.then_some(dim), &clipped.text);
@@ -1259,19 +1250,11 @@ impl Menu for PanelMenu {
             return lines.join("\n");
         }
 
-        let body: Vec<String> = if layout.visible.is_empty() {
-            vec![quiet_row(
-                EMPTY_TEXT,
-                layout.list_inner,
-                use_ansi_coloring.then_some(dim),
-            )]
-        } else {
-            layout
-                .visible
-                .iter()
-                .map(|r| self.render_list_row(r, &layout, use_ansi_coloring))
-                .collect()
-        };
+        let body: Vec<String> = layout
+            .visible
+            .iter()
+            .map(|r| self.render_list_row(r, &layout, use_ansi_coloring))
+            .collect();
         let label = match (
             layout.hidden > 0,
             !values.is_empty() && self.results_are_provisional(),
@@ -2066,7 +2049,7 @@ mod tests {
         assert_eq!(editor.get_buffer(), "ca");
         assert!(!menu.menu_string(8, false).contains('…'));
 
-        // 5. Fresh(empty): clears stale preview and renders `"no completions"`, not `"⟳ loading…"`.
+        // 5. Fresh(empty): clears stale preview and leaves the screen.
         menu.update_values(
             &mut editor,
             &mut FixedResult(CompletionResult::fresh(Vec::<Suggestion>::new())),
@@ -2074,11 +2057,7 @@ mod tests {
         assert!(!menu.results_are_provisional());
         assert!(menu.rows_model().is_empty());
         assert!(menu.preview().is_none());
-        let empty_drawn = menu.menu_string(8, false);
-        assert!(
-            empty_drawn.contains("no completions") && !empty_drawn.contains("⟳ loading…"),
-            "{empty_drawn}"
-        );
+        assert!(menu.is_active() && !menu.is_visible());
     }
 
     #[test]

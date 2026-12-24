@@ -379,14 +379,7 @@ impl IdeMenu {
         let mut values = self.get_values().len() as u16;
 
         if values == 0 {
-            // While a background completion is still in flight there is nothing to
-            // show yet, so reserve no space; otherwise the empty menu is a settled
-            // result and reserves 1 line for the no_records_msg.
-            return if self.session.awaiting_results() {
-                0
-            } else {
-                1
-            };
+            return 0;
         }
 
         if self.default_details.border.is_some() {
@@ -430,20 +423,6 @@ impl IdeMenu {
             details.space_left
         };
         (!use_ansi_coloring).then(|| MarkerColumn::new(gap, details.space_right))
-    }
-
-    fn no_records_msg(&self, use_ansi_coloring: bool) -> String {
-        let msg = "NO RECORDS FOUND";
-        if use_ansi_coloring {
-            format!(
-                "{}{}{}",
-                self.settings.color.selected_text_style.prefix(),
-                msg,
-                RESET
-            )
-        } else {
-            msg.to_string()
-        }
     }
 
     fn create_description(
@@ -1010,6 +989,10 @@ impl Menu for IdeMenu {
         self.session.awaiting_first_answer()
     }
 
+    fn is_visible(&self) -> bool {
+        self.is_active() && self.session.has_list()
+    }
+
     fn menu_required_lines(&self, _terminal_columns: u16) -> u16 {
         self.get_rows()
             .min(self.default_details.max_completion_height)
@@ -1017,13 +1000,7 @@ impl Menu for IdeMenu {
 
     fn menu_string(&self, available_lines: u16, use_ansi_coloring: bool) -> String {
         if self.get_values().is_empty() {
-            if self.session.awaiting_results() {
-                // A background completion is still running; draw nothing rather
-                // than flashing "NO RECORDS FOUND" before the results land.
-                String::new()
-            } else {
-                self.no_records_msg(use_ansi_coloring)
-            }
+            String::new()
         } else {
             // Without color a `>` marks the selection, in the column left of
             // the completion box. That is the menu's indentation, or the gap
@@ -2411,16 +2388,5 @@ mod tests {
             (40, 20),
         );
         assert_eq!(menu.working_details.space_left, space_left);
-    }
-
-    #[rstest]
-    #[case::plain(false, "NO RECORDS FOUND".to_string())]
-    #[case::colored(true, format!(
-        "{}NO RECORDS FOUND{RESET}",
-        MenuSettings::default().color.selected_text_style.prefix()
-    ))]
-    fn empty_menu_says_so(#[case] use_ansi_coloring: bool, #[case] msg: String) {
-        let menu = IdeMenu::default();
-        assert_eq!(menu.menu_string(10, use_ansi_coloring), msg);
     }
 }

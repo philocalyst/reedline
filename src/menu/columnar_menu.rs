@@ -312,11 +312,10 @@ impl ColumnarMenu {
 
     /// Calculates how many rows the menu will use
     ///
-    /// The *layout* answer, so it may be 0 while a completion is still in
-    /// flight; grid arithmetic asks [`grid_rows`](Self::grid_rows) instead.
+    /// The *layout* answer, so it is 0 with nothing to list; grid arithmetic
+    /// asks [`grid_rows`](Self::grid_rows) instead.
     fn get_rows(&self) -> u16 {
-        if self.get_values().is_empty() && self.session.awaiting_results() {
-            // No reason to save space if we're waiting for results.
+        if self.get_values().is_empty() {
             0
         } else {
             self.grid_rows().get().min(u16::MAX as usize) as u16
@@ -350,20 +349,6 @@ impl ColumnarMenu {
     /// Returns working details col width
     fn get_width(&self) -> usize {
         self.working_details.col_width
-    }
-
-    fn no_records_msg(&self, use_ansi_coloring: bool) -> String {
-        let msg = "NO RECORDS FOUND";
-        if use_ansi_coloring {
-            format!(
-                "{}{}{}",
-                self.settings.color.selected_text_style.prefix(),
-                msg,
-                RESET
-            )
-        } else {
-            msg.to_string()
-        }
     }
 
     /// Returns working details columns
@@ -729,6 +714,10 @@ impl Menu for ColumnarMenu {
         self.session.awaiting_first_answer()
     }
 
+    fn is_visible(&self) -> bool {
+        self.is_active() && self.session.has_list()
+    }
+
     fn selection_at(
         &self,
         column: u16,
@@ -784,13 +773,7 @@ impl Menu for ColumnarMenu {
         // every row down to the bottom of the screen.
         let available_lines = available_lines.min(self.status_cap.unwrap_or(u16::MAX));
         if self.get_values().is_empty() {
-            if self.session.awaiting_results() {
-                // A background completion is still running; draw nothing rather
-                // than flashing "NO RECORDS FOUND" before the results land.
-                String::new()
-            } else {
-                self.no_records_msg(use_ansi_coloring)
-            }
+            String::new()
         } else {
             // It seems that crossterm prefers to have a complete string ready to be printed
             // rather than looping through the values and printing multiple things
@@ -1306,26 +1289,6 @@ mod tests {
         menu.recompute_layout(&painter);
 
         assert_eq!(menu.menu_required_lines(20), 15);
-    }
-
-    #[test]
-    fn pending_completion_draws_nothing_instead_of_no_records() {
-        let mut menu = ColumnarMenu::default().with_name("testmenu");
-        let mut editor = Editor::default();
-
-        // A settled, genuinely empty result shows "NO RECORDS FOUND" on 1 line.
-        let mut empty = FakeCompleter::new(&[]);
-        setup_menu(&mut menu, &mut editor, &mut empty, (30, 10));
-        assert_eq!(menu.get_rows(), 1);
-        assert!(menu.menu_string(10, false).contains("NO RECORDS FOUND"));
-
-        // A pending result (background work still in flight) reserves no space and
-        // draws nothing, so the menu never flashes "NO RECORDS FOUND".
-        let mut pending = PendingCompleter;
-        setup_menu(&mut menu, &mut editor, &mut pending, (30, 10));
-        assert_eq!(menu.get_rows(), 0);
-        assert_eq!(menu.menu_required_lines(30), 0);
-        assert!(menu.menu_string(10, false).is_empty());
     }
 
     /// Completer with fixed value and span

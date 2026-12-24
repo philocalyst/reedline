@@ -247,7 +247,8 @@ pub trait Menu: Send {
     }
 
     /// Whether the menu is on screen. An active menu still awaiting its first answer
-    /// is not: it takes input, but claims no indicator and reserves no rows.
+    /// is not, nor is a completion menu that has nothing to list: it takes input, but
+    /// claims no indicator and reserves no rows.
     fn is_visible(&self) -> bool {
         self.is_active() && !self.is_awaiting_first_answer()
     }
@@ -757,6 +758,10 @@ impl Menu for ReedlineMenu {
         self.as_ref().is_awaiting_first_answer()
     }
 
+    fn is_visible(&self) -> bool {
+        self.as_ref().is_visible()
+    }
+
     fn set_cursor_pos(&mut self, pos: (u16, u16)) {
         self.as_mut().set_cursor_pos(pos);
     }
@@ -811,6 +816,34 @@ mod tests {
             settings = settings.with_input_mode(mode);
         }
         assert_eq!(settings.effective_input_mode(), expected);
+    }
+
+    /// Answers with what it holds.
+    struct Answer(crate::CompletionResult);
+
+    impl Completer for Answer {
+        fn complete(&mut self, _line: &str, _pos: usize) -> crate::CompletionResult {
+            self.0.clone()
+        }
+    }
+
+    /// A completion menu is on screen for as long as it has something to list,
+    /// and stays active without: it never says in a row of its own that it has
+    /// nothing, and is back once there is something again.
+    #[rstest]
+    #[case::ide(Box::new(IdeMenu::default()))]
+    #[case::columnar(Box::new(ColumnarMenu::default()))]
+    #[case::panel(Box::new(PanelMenu::default()))]
+    fn a_completion_menu_with_nothing_to_list_is_not_on_screen(#[case] mut menu: Box<dyn Menu>) {
+        let mut editor = Editor::default();
+        menu.menu_event(MenuEvent::Activate(false));
+        for listed in [0, 2, 0, 1] {
+            let values = vec![Suggestion::default(); listed];
+            let answer = crate::CompletionResult::fresh(values);
+            menu.update_values(&mut editor, &mut Answer(answer));
+            assert!(menu.is_active());
+            assert_eq!(menu.is_visible(), listed > 0, "with {listed} to list");
+        }
     }
 
     /// Answers every query with one suggestion naming where it came from.

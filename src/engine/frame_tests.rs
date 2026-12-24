@@ -405,13 +405,13 @@ fn a_click_after_a_streaming_paint_maps_through_the_streaming_layout() {
     let [streaming, frame] = both_painters((20, 6), |rl| {
         set_buffer(rl, "ab\ncd", 0);
         paint(rl, &BARE);
-        set_buffer(rl, "wxyz", 0);
+        set_buffer(rl, "wxyz", 4);
         open_menu(rl);
         paint_streaming(rl, &BARE);
         (click(rl, (5, 0)), painted_a_frame(rl))
     });
 
-    assert_eq!(frame, (0, false));
+    assert_eq!(frame, (4, false));
     assert_eq!(streaming, frame);
 }
 

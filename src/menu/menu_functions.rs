@@ -19,7 +19,7 @@ pub use crate::utils::selection::{parse_selection_char, Pick, Place, Selection};
 
 /// Appended to whatever `truncate_with_ansi` keeps, so callers must allow at
 /// least its width.
-const TRUNCATION_SUFFIX: &str = "...";
+pub(crate) const TRUNCATION_SUFFIX: &str = "...";
 
 /// Find differing substring between two strings.
 ///
@@ -148,10 +148,8 @@ pub(crate) fn scroll_offset_usize(selected: usize, current: usize, window: usize
 /// Where a menu stands between its activation and a final answer about the
 /// line on screen.
 ///
-/// One value instead of three flags (`awaiting_results`, `provisional_results`,
-/// `opening`), whose invariants — pending implies provisional, and only a final
-/// answer may end the opening phase — lived in the update order rather than in
-/// a type that cannot express their violation.
+/// Pending implies provisional, and only a final answer ends the opening
+/// phase: neither can be broken by the order of the updates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CompletionPhase {
     /// Activated with nothing asked about the line yet: no answer is
@@ -212,16 +210,6 @@ impl CompletionPhase {
             CompletionPhase::Unasked | CompletionPhase::Open(AnswerKind::Fresh) => false,
             CompletionPhase::Opening(_) | CompletionPhase::Open(AnswerKind::Provisional(_)) => true,
         }
-    }
-
-    /// Whether a background answer is still outstanding, so an empty menu
-    /// means "still computing" rather than "no records".
-    pub(crate) fn awaiting_results(self) -> bool {
-        matches!(
-            self,
-            CompletionPhase::Opening(Provisional::Pending)
-                | CompletionPhase::Open(AnswerKind::Provisional(Provisional::Pending))
-        )
     }
 
     /// Whether no final answer about the line on screen has landed yet.
@@ -623,14 +611,17 @@ impl CompletionSession {
         self.phase.provisional()
     }
 
-    /// Whether a background completion request is currently pending.
-    pub fn awaiting_results(&self) -> bool {
-        self.phase.awaiting_results()
-    }
-
     /// Whether no final (`Fresh`) answer has arrived since activation.
     pub fn awaiting_first_answer(&self) -> bool {
         self.phase.awaiting_first_answer()
+    }
+
+    /// Whether there is a list to draw: an answer about the line on screen has
+    /// landed, and it holds something. A menu with nothing to list is not on
+    /// screen, rather than saying so in a row of its own. It stays active, so
+    /// it is back as soon as the line matches again.
+    pub fn has_list(&self) -> bool {
+        !self.awaiting_first_answer() && !self.suggestions().is_empty()
     }
 
     /// Reset completion results, phase, and row selector for a fresh menu activation.
