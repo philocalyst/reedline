@@ -25,6 +25,8 @@ const BORDER_ROWS: u16 = 2;
 const MIN_FRAMED_WIDTH: u16 = 10;
 const MIN_LIST_INNER: usize = 8;
 const MIN_PREVIEW_BESIDE: usize = 20;
+/// The columns a preview is given before the descriptions of a list are.
+const FAIR_PREVIEW: usize = 44;
 const MIN_STACKED_ROWS: u16 = 6;
 const MIN_DESCRIPTION: usize = 4;
 const MAX_DETAIL_COL_WIDTH: usize = 24;
@@ -171,6 +173,8 @@ struct Layout {
     visible: Vec<PanelRow>,
     hidden: usize,
     preview: PreviewLayout,
+    /// The columns of text a preview has here, or none where it is not shown.
+    preview_cols: usize,
 }
 
 impl Layout {
@@ -512,11 +516,15 @@ impl PanelMenu {
         }
         let asked = PreviewAsked {
             index: self.state.selected,
-            cols: coord(usize::from(self.width).saturating_sub(5).max(1)),
+            cols: coord(
+                self.plan_layout(self.width, self.available_rows)
+                    .preview_cols,
+            ),
             rows: self.available_rows.saturating_sub(BORDER_ROWS).max(1),
         };
         if self.state.preview.as_ref().is_none_or(|p| p.asked != asked) {
-            let selected = self.state.session.suggestions().get(asked.index);
+            let selected =
+                (self.state.session.suggestions().get(asked.index)).filter(|_| asked.cols > 0);
             let preview = selected
                 .zip(self.delegate.as_mut())
                 .and_then(|(item, delegate)| delegate.preview(item, asked.cols, asked.rows))
@@ -620,8 +628,21 @@ impl PanelMenu {
             + 2)
         .min(screen_cols);
 
+        // The descriptions of the list are cut before the preview is too narrow to read.
+        let names_cols =
+            (item_base + detail_widths.iter().map(|w| 2 + w).sum::<usize>()).max(title_cols) + 2;
+        let squeezed = base_cols
+            .min(names_cols.max(screen_cols.saturating_sub(FAIR_PREVIEW + 1)))
+            .max(MIN_LIST_INNER + 2)
+            .min(base_cols);
+        let beside = screen_cols.saturating_sub(squeezed + 1);
+        let preview_cols = if beside >= MIN_PREVIEW_BESIDE {
+            beside - 2
+        } else {
+            max_inner.saturating_sub(2).max(1)
+        };
         let (window, list_inner, preview) =
-            self.place_preview(&all_rows, window, base_cols, screen_cols, avail);
+            self.place_preview(&all_rows, window, (squeezed, base_cols), screen_cols, avail);
         let mut layout = Layout {
             framed: true,
             left: 0,
@@ -633,6 +654,7 @@ impl PanelMenu {
             hidden: values.len().saturating_sub(shown_of(&window)),
             visible: all_rows[window].to_vec(),
             preview,
+            preview_cols,
         };
         layout.left = self
             .anchor_column()
@@ -718,14 +740,14 @@ impl PanelMenu {
     }
 
     /// Where the preview goes for a framed list `base_cols` wide, showing the rows of `window`:
-    /// beside the list where there is room, otherwise below it, on a smaller window of rows,
-    /// where there are rows enough. Returns the window shown, the inner width of the list, and
-    /// where the preview goes.
+    /// beside the list, which gives it the columns it is wide down to `squeezed`, where there is
+    /// room, otherwise below it, on a smaller window of rows, where there are rows enough. Returns
+    /// the window shown, the inner width of the list, and where the preview goes.
     fn place_preview(
         &self,
         all_rows: &[PanelRow],
         window: Range<usize>,
-        base_cols: usize,
+        (squeezed, base_cols): (usize, usize),
         screen_cols: usize,
         avail: u16,
     ) -> (Range<usize>, usize, PreviewLayout) {
@@ -733,17 +755,15 @@ impl PanelMenu {
         let Some(preview) = self.preview().filter(|p| !p.is_empty()) else {
             return (window, list_inner, PreviewLayout::None);
         };
-        let beside_room = screen_cols.saturating_sub(base_cols + 1);
+        let beside_room = screen_cols.saturating_sub(squeezed + 1);
         if beside_room >= MIN_PREVIEW_BESIDE {
             let rows = preview
                 .lines
                 .len()
                 .clamp(1, usize::from(avail.saturating_sub(BORDER_ROWS).max(1)));
-            let inner = (preview_content_width(preview, rows)
-                .min(beside_room.saturating_sub(2).max(1))
-                + 2)
-            .min(beside_room);
-            return (window, list_inner, PreviewLayout::Beside { inner, rows });
+            let inner = (preview_content_width(preview, rows) + 2).min(beside_room);
+            let list_cols = base_cols.min(screen_cols - 1 - inner);
+            return (window, list_cols - 2, PreviewLayout::Beside { inner, rows });
         }
         let max_inner = screen_cols.saturating_sub(2).max(1);
         let cap_avail = avail.min(self.max_rows);
@@ -1629,6 +1649,41 @@ mod tests {
         fn preview(&mut self, s: &Suggestion, _: u16, _: u16) -> Option<PanelPreview> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Some(PanelPreview::new(vec![s.value.clone()]))
+        }
+    }
+
+    /// A list with long descriptions leaves its preview room to be read, and a preview is asked
+    /// for at the width it is shown at.
+    #[test]
+    fn a_preview_beside_a_wide_list_has_room() {
+        struct Ruler;
+        impl PanelDelegate for Ruler {
+            fn preview(&mut self, _: &Suggestion, cols: u16, _: u16) -> Option<PanelPreview> {
+                Some(PanelPreview::new(vec!["=".repeat(cols.into())]))
+            }
+        }
+        for (width, room) in [(100, 42..80), (80, 42..60), (30, 24..28)] {
+            let items = (["checkout", "commit"].into_iter())
+                .map(|value| Suggestion {
+                    value: value.into(),
+                    description: Some("words about it ".repeat(4)),
+                    ..Suggestion::default()
+                })
+                .collect::<Vec<_>>();
+            let mut menu = PanelMenu::default().with_delegate(Box::new(Ruler));
+            (menu.width, menu.available_rows) = (width, 12);
+            menu.apply_event(
+                MenuEvent::Activate(false),
+                &mut editor_with("", 0),
+                &mut FixedResult(CompletionResult::fresh(items)),
+            );
+            menu.sync_state();
+            let drawn = menu.menu_string(12, false);
+            let shown = drawn.chars().filter(|&c| c == '=').count();
+            assert!(
+                room.contains(&shown) && !drawn.contains("=…"),
+                "{width}: {shown}\n{drawn}"
+            );
         }
     }
 
