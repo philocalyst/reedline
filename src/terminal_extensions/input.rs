@@ -60,23 +60,27 @@ pub(crate) fn read() -> io::Result<Event> {
     event::read()
 }
 
-/// The next event, or `None` once `wake` is woken, sleeping until either
+/// The next event, or `None` once `wake` is woken or `timeout` has run out,
+/// sleeping until the first of them
 ///
-/// Only the tty watch can be woken. Without it this is [`read`], for an editor
-/// that nothing else can wake: see [`wakes`].
+/// Only the tty watch can be woken. Without it an editor that something else
+/// can wake needs a `timeout`: see [`wakes`].
 #[cfg_attr(not(unix), allow(unused_variables))]
-pub(crate) fn wait(wake: &Wake) -> io::Result<Option<Event>> {
+pub(crate) fn wait(wake: &Wake, timeout: Option<Duration>) -> io::Result<Option<Event>> {
     #[cfg(unix)]
     if let Some(watch) = unix::watch() {
         // A watch that retires in its sleep hands back to the loop as well,
         // which polls from then on
-        if !watch.sleep(|| wake.is_woken())? {
+        if !watch.sleep(timeout.unwrap_or(Duration::MAX), || wake.is_woken())? {
             wake.take_woken();
             return Ok(None);
         }
         return event::read().map(Some);
     }
-    read().map(Some)
+    match timeout {
+        Some(timeout) if !poll(timeout)? => Ok(None),
+        _ => read().map(Some),
+    }
 }
 
 /// Whether a [`Wake`] can end a [`wait`], which only the tty watch makes
@@ -240,10 +244,14 @@ mod unix {
             self.poll_with(timeout, event::poll)
         }
 
-        /// Sleep until an event is ready, `true`, or until `woken` or the watch
-        /// retires, `false`
-        pub(super) fn sleep(&self, woken: impl Fn() -> bool) -> io::Result<bool> {
-            self.poll_until(Duration::MAX, event::poll, || woken() || !self.trusted())
+        /// Sleep until an event is ready, `true`, or until `woken`, the timeout
+        /// has run out or the watch retires, `false`
+        pub(super) fn sleep(
+            &self,
+            timeout: Duration,
+            woken: impl Fn() -> bool,
+        ) -> io::Result<bool> {
+            self.poll_until(timeout, event::poll, || woken() || !self.trusted())
         }
 
         /// [`Self::poll`], with `look` standing in for `crossterm::event::poll`
@@ -379,6 +387,8 @@ mod tests {
         pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags},
     };
 
+    use rstest::rstest;
+
     use super::unix::{judge, Line, Watch, CROSSTERM_LOOK, MAX_IDLE_WAKEUPS};
 
     /// A pty pair: the master, played by the terminal, and the watched slave
@@ -463,8 +473,12 @@ mod tests {
         raiser.join().unwrap();
     }
 
-    #[test]
-    fn a_wake_ends_a_sleep() {
+    /// With a timeout as without: an editor that polls for one thing is still
+    /// woken for the others.
+    #[rstest]
+    #[case::asleep(Duration::MAX)]
+    #[case::polling(Duration::from_secs(30))]
+    fn a_wake_ends_a_wait(#[case] timeout: Duration) {
         let (_master, watch) = pty();
         let woken = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -474,11 +488,7 @@ mod tests {
                 watch.interrupt();
             });
             let start = Instant::now();
-            let ready = watch.poll_until(
-                Duration::MAX,
-                |_| Ok(false),
-                || woken.load(Ordering::Acquire),
-            );
+            let ready = watch.poll_until(timeout, |_| Ok(false), || woken.load(Ordering::Acquire));
             assert!(!ready.unwrap(), "a wake is no event");
             assert!(start.elapsed() < Duration::from_secs(2), "slept on");
         });

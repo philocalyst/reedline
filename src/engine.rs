@@ -1623,17 +1623,15 @@ impl Reedline {
             let mut events: Vec<Event> = vec![];
 
             if !self.immediately_accept {
-                if needs_polling || completions.polled {
-                    if input::poll(self.poll_interval)? {
-                        events.push(input::read()?);
-                    }
-                } else {
-                    // Sleep until the terminal has an event or something woke
-                    // the editor, which the top of the loop then looks at.
-                    match input::wait(&self.wake)? {
-                        Some(event) => events.push(event),
-                        None => continue,
-                    }
+                // Sleep until the terminal has an event or there is something
+                // for the top of the loop to look at: whatever woke the editor,
+                // or what cannot wake it and is looked at on a timer. A wake
+                // ends either wait, so nothing that wakes is held up by
+                // something else that has to be polled.
+                let timeout = (needs_polling || completions.polled).then_some(self.poll_interval);
+                match input::wait(&self.wake, timeout)? {
+                    Some(event) => events.push(event),
+                    None => continue,
                 }
 
                 // Receive all events in the queue without blocking. Will stop when
