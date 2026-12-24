@@ -2027,7 +2027,7 @@ impl Painter {
             &*lines.prompt_indicator,
             lines.before_cursor,
             lines.after_cursor,
-            lines.hint,
+            &*lines.hint,
         ]
         .concat();
         let screen_width = self.screen_width();
@@ -2220,7 +2220,7 @@ impl Painter {
             self.print_status(lines, use_ansi_coloring, layout)?;
             self.print_menu(menu, use_ansi_coloring, layout)?;
         } else {
-            self.stdout.queue(Print(lines.hint))?;
+            self.stdout.queue(Print(&*lines.hint))?;
             self.print_status(lines, use_ansi_coloring, layout)?;
         }
 
@@ -2363,7 +2363,7 @@ impl Painter {
             self.print_menu(menu, use_ansi_coloring, layout)?;
         } else if screen_height == 0 {
             // Until the height is known, keep the first logical line as before.
-            for text in [lines.after_cursor, lines.hint] {
+            for text in [lines.after_cursor, &*lines.hint] {
                 self.print_up_to_break(buffer_lines_up_to_break(text, 0, Some(0)))?;
             }
         } else {
@@ -2373,7 +2373,7 @@ impl Painter {
             )
             .unwrap_or_default();
             // The tail shares the remaining screen space, including soft wraps.
-            for text in [lines.after_cursor, lines.hint] {
+            for text in [lines.after_cursor, &*lines.hint] {
                 let mut end = 0;
                 while end < text.len() {
                     let rest = &text[end..];
@@ -4240,7 +4240,7 @@ mod tests {
             prompt_indicator: Cow::Borrowed(indicator),
             before_cursor: before,
             after_cursor: after,
-            hint: "",
+            hint: Cow::Borrowed(""),
             right_prompt_on_last_line: false,
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
@@ -4681,7 +4681,7 @@ mod tests {
     fn a_wrapped_hint_keeps_the_prompt_visible() {
         let hint = "long ".repeat(80);
         let mut lines = make_lines("prompt", "> ", "", "{", "");
-        lines.hint = &hint;
+        lines.hint = hint.into();
         let (out, _, large) = capture_repaint(&lines, 0);
         assert!(large);
 
@@ -5027,7 +5027,7 @@ mod tests {
         let menu =
             menu_rows.map(|rows| ReedlineMenu::EngineCompleter(Box::new(TestMenu::new(rows))));
         let mut lines = make_lines(TEST_PROMPT, "", "", before, after);
-        lines.hint = hint;
+        lines.hint = hint.into();
 
         let replayed = capture_repaint_then_exit(&lines, menu.as_ref());
 

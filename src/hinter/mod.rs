@@ -50,11 +50,15 @@ pub trait Hinter: Send {
     /// for incremental completion
     fn next_hint_token(&self) -> String;
 
-    /// Whether the hint continues the text before the cursor, so that it can
-    /// stand in for the auto-pair closers right after the cursor.
+    /// Whether the hint continues the text before the cursor, rather than the
+    /// whole buffer.
     ///
-    /// When this returns `true` and only closers of the configured
-    /// [`AutoPairs`](crate::AutoPairs) follow the cursor, as in `f(gs|)`,
+    /// When this returns `true`, the hinter is asked only where there is
+    /// nothing but its hint to draw: at the end of the buffer, or where only
+    /// closers of the configured [`AutoPairs`](crate::AutoPairs) follow the
+    /// cursor. At any other cursor it is not asked, and no hint is shown.
+    ///
+    /// Before closers, as in `f(gs|)`,
     /// [`handle`](Self::handle) receives just the text before the cursor, with
     /// `pos` at its end. The hint is shown and inserted at the cursor in place
     /// of the closers, provided the [`Highlighter`](crate::Highlighter) can

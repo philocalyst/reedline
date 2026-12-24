@@ -4,10 +4,14 @@ use super::utils::{
     resolve_wrap, wrap_position,
 };
 use crate::{
-    menu::{Menu, ReedlineMenu},
+    menu::{
+        menu_functions::{truncate_with_ansi, TRUNCATION_SUFFIX},
+        Menu, ReedlineMenu,
+    },
     prompt::PromptEditMode,
     Prompt, PromptHistorySearch,
 };
+use nu_ansi_term::ansi::RESET;
 use std::borrow::Cow;
 
 /// Aggregate of prompt and input string used by `Painter`
@@ -18,7 +22,7 @@ pub(crate) struct PromptLines<'prompt> {
     pub(crate) prompt_indicator: Cow<'prompt, str>,
     pub(crate) before_cursor: &'prompt str,
     pub(crate) after_cursor: &'prompt str,
-    pub(crate) hint: &'prompt str,
+    pub(crate) hint: Cow<'prompt, str>,
     pub(crate) right_prompt_on_last_line: bool,
     /// What the exit path reprints after the cursor, when that is not
     /// `after_cursor`: a history hint drawn in place of trailing auto-pair
@@ -72,7 +76,7 @@ impl<'prompt> PromptLines<'prompt> {
             prompt_indicator,
             before_cursor,
             after_cursor,
-            hint,
+            hint: Cow::Borrowed(hint),
             right_prompt_on_last_line,
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
@@ -107,6 +111,35 @@ impl<'prompt> PromptLines<'prompt> {
                 BufferText::Drawn(self.after_cursor),
             ),
         }
+    }
+
+    /// Keep of the hint what fits the row it starts on, ending in `...` when
+    /// that is not all of it. Accepting it still takes the whole.
+    pub(crate) fn with_hint_on_one_row(mut self, terminal_columns: u16) -> Self {
+        let text = [
+            &*self.prompt_str_left,
+            &self.prompt_indicator,
+            self.before_cursor,
+            self.after_cursor,
+        ];
+        let Some(end) = wrap_position(text, terminal_columns) else {
+            return self;
+        };
+        let room = terminal_columns - resolve_wrap(end, terminal_columns).0;
+        let (first, more) = match self.hint.split_once('\n') {
+            Some((first, _)) => (first, TRUNCATION_SUFFIX),
+            None => (&*self.hint, ""),
+        };
+        let whole = [first, more].concat();
+        let mut row = truncate_with_ansi(&whole, room.into()).into_owned();
+        if line_width(&row) > room.into() {
+            row.clear();
+        } else if row.contains('\x1b') {
+            // What ended the hint's style may have been cut off.
+            row.push_str(RESET);
+        }
+        self.hint = Cow::Owned(row);
+        self
     }
 
     /// Set the status line drawn below the buffer. See [`Self::status`].
@@ -180,7 +213,7 @@ impl<'prompt> PromptLines<'prompt> {
         if !before_cursor {
             input += self.after_cursor;
             if menu.is_none() {
-                input += self.hint;
+                input += &self.hint;
             }
         }
 
@@ -241,7 +274,7 @@ impl<'prompt> PromptLines<'prompt> {
         let first_line_left_prompt = self.prompt_str_left.lines().next();
         let last_line_left_prompt = self.prompt_str_left.lines().last();
 
-        let prompt_lines_total = self.before_cursor.to_string() + self.after_cursor + self.hint;
+        let prompt_lines_total = self.before_cursor.to_string() + self.after_cursor + &self.hint;
         let prompt_lines_first = prompt_lines_total.lines().next();
 
         let mut estimate = 0; // space in front of the input
@@ -446,7 +479,7 @@ mod tests {
             prompt_indicator: Cow::Borrowed(prompt_indicator),
             before_cursor,
             after_cursor: "",
-            hint: "",
+            hint: Cow::Borrowed(""),
             right_prompt_on_last_line: false,
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
@@ -486,7 +519,7 @@ mod tests {
             prompt_indicator: Cow::Borrowed(prompt_indicator),
             before_cursor,
             after_cursor,
-            hint: "",
+            hint: Cow::Borrowed(""),
             right_prompt_on_last_line: false,
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
@@ -534,7 +567,7 @@ mod tests {
             prompt_indicator: Cow::Borrowed(prompt_indicator),
             before_cursor,
             after_cursor: "",
-            hint: "",
+            hint: Cow::Borrowed(""),
             right_prompt_on_last_line: false,
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
@@ -565,7 +598,7 @@ mod tests {
             prompt_indicator: Cow::Borrowed(prompt_indicator),
             before_cursor: "",
             after_cursor: "",
-            hint: "",
+            hint: Cow::Borrowed(""),
             right_prompt_on_last_line: false,
             exit_after_cursor: None,
             status: Cow::Borrowed(""),
@@ -584,7 +617,7 @@ mod tests {
             prompt_indicator: Cow::Borrowed(""),
             before_cursor: "",
             after_cursor: "",
-            hint: "",
+            hint: Cow::Borrowed(""),
             right_prompt_on_last_line: false,
             exit_after_cursor: None,
             status: Cow::Borrowed(""),

@@ -521,6 +521,16 @@ impl DeferredMenuCompletion {
     }
 }
 
+/// Where the history hint goes on from. See [`Reedline::hint_site`].
+enum HintSite {
+    /// The end of the line, all of which it is hinted from.
+    End,
+    /// The cursor, with only these auto-pair closers after it, as in `(gs|)`:
+    /// the text before them is hinted from, and the hint stands in for those it
+    /// closes itself.
+    OverClosers(String),
+}
+
 /// The line as one paint draws it, before it is laid out under the prompt.
 /// Owned, so that it can be composed again when an open menu edits the line.
 struct Composed {
@@ -3250,41 +3260,39 @@ impl Reedline {
         } else {
             hinter.next_hint_token()
         };
-        if !self.hints_active() || accepted.is_empty() || self.active_menu().is_some() {
+        if accepted.is_empty() || self.active_menu().is_some() {
             return EventStatus::Inapplicable;
         }
 
-        // Checked before the buffer end: a block caret resting on the last
-        // closer counts as at the end, but the text belongs before it.
-        if let Some(closers) = self.trailing_closers_for_hint().map(str::to_owned) {
-            let offsets = closer_offsets_for_hint(
-                self.highlighter.as_ref(),
-                self.editor.get_buffer(),
-                self.editor.insertion_point(),
-                &full,
-                &closers,
-            );
-            // A partial acceptance must be a prefix of the hint to know which
-            // closers it has reached.
-            let Some(offsets) = offsets.filter(|_| full.starts_with(&accepted)) else {
-                return EventStatus::Inapplicable;
-            };
-            let closed = offsets.iter().filter(|&&at| at < accepted.len()).count();
-            let left_over = closers
-                .char_indices()
-                .nth(closed)
-                .map_or("", |(index, _)| &closers[index..]);
-            self.editor.sync_edit_mode(self.edit_mode.edit_mode());
-            self.editor.replace_to_line_end(&accepted, left_over);
-            return EventStatus::Handled;
-        }
-
-        if self.editor.is_cursor_at_buffer_end() {
-            self.editor.prepare_append_at_buffer_end();
-            self.run_edit_commands(&[EditCommand::InsertString(accepted)]);
-            EventStatus::Handled
-        } else {
-            EventStatus::Inapplicable
+        match self.hint_site() {
+            Some(HintSite::OverClosers(closers)) => {
+                let offsets = closer_offsets_for_hint(
+                    self.highlighter.as_ref(),
+                    self.editor.get_buffer(),
+                    self.editor.insertion_point(),
+                    &full,
+                    &closers,
+                );
+                // A partial acceptance must be a prefix of the hint to know which
+                // closers it has reached.
+                let Some(offsets) = offsets.filter(|_| full.starts_with(&accepted)) else {
+                    return EventStatus::Inapplicable;
+                };
+                let closed = offsets.iter().filter(|&&at| at < accepted.len()).count();
+                let left_over = closers
+                    .char_indices()
+                    .nth(closed)
+                    .map_or("", |(index, _)| &closers[index..]);
+                self.editor.sync_edit_mode(self.edit_mode.edit_mode());
+                self.editor.replace_to_line_end(&accepted, left_over);
+                EventStatus::Handled
+            }
+            Some(HintSite::End) if self.editor.is_cursor_at_buffer_end() => {
+                self.editor.prepare_append_at_buffer_end();
+                self.run_edit_commands(&[EditCommand::InsertString(accepted)]);
+                EventStatus::Handled
+            }
+            _ => EventStatus::Inapplicable,
         }
     }
 
@@ -3297,17 +3305,27 @@ impl Reedline {
         (!after.is_empty() && only_closers).then_some(after)
     }
 
-    /// The trailing auto-pair closers a history hint may stand in for: those
-    /// of [`Self::trailing_auto_pair_closers`], when the hinter continues the
-    /// text before the cursor and nothing else claims the cursor area, which a
-    /// selection or an open menu does.
-    fn trailing_closers_for_hint(&self) -> Option<&str> {
-        let hinter = self.hinter.as_ref()?;
-        let free = hinter.continues_text_before_cursor()
-            && self.hints_active()
-            && !self.menus.iter().any(|menu| menu.is_active())
-            && !self.editor.cursor_is_a_selection();
-        free.then(|| self.trailing_auto_pair_closers()).flatten()
+    /// Where the hint for the line as it stands goes, `None` when none has a
+    /// place in it. Drawing a hint and accepting it both go by this, so none is
+    /// drawn where it could not be accepted, unless its hinter is one that
+    /// hints from the whole line wherever the cursor is.
+    fn hint_site(&self) -> Option<HintSite> {
+        let hinter = self.hinter.as_ref().filter(|_| self.hints_active())?;
+        if !hinter.continues_text_before_cursor() {
+            return Some(HintSite::End);
+        }
+        // Asked before the buffer end: a block caret resting on the last closer
+        // counts as at the end, but the text belongs before it. A selection or
+        // an open menu claims the closers' cells for itself.
+        let claimed =
+            self.editor.cursor_is_a_selection() || self.menus.iter().any(|menu| menu.is_active());
+        match self.trailing_auto_pair_closers() {
+            Some(closers) if !claimed => Some(HintSite::OverClosers(closers.to_owned())),
+            _ => self
+                .editor
+                .is_cursor_at_buffer_end()
+                .then_some(HintSite::End),
+        }
     }
 
     /// Repaint of either the buffer or the parts for reverse history search
@@ -3663,14 +3681,12 @@ impl Reedline {
             .paints_frames()
             .then(|| styled_text.render_buffer_around(cursor, use_ansi_coloring));
 
-        // With only auto-pair closers after the cursor, as in `(gs|)`, a
-        // hinter that continues the text before it hints from that text and
-        // its hint is drawn in place of the closers. A hint the highlighter
-        // does not see closing them would drop them on accept, so none shows.
-        let trailing_closers = self.trailing_closers_for_hint().map(str::to_owned);
-        let hinted_line = match trailing_closers {
-            Some(_) => &buffer_to_paint[..cursor],
-            None => buffer_to_paint,
+        let site = self.hint_site();
+        let (hinted_line, hinted_pos) = match site {
+            Some(HintSite::OverClosers(_)) => (&buffer_to_paint[..cursor], cursor),
+            // A block caret rests on the last grapheme, which the hint follows.
+            _ if self.editor.is_cursor_at_buffer_end() => (buffer_to_paint, buffer_to_paint.len()),
+            _ => (buffer_to_paint, cursor),
         };
 
         // Decided from the hint this paint looked up, never a stale one: the
@@ -3679,11 +3695,11 @@ impl Reedline {
         // Escaped here rather than in each hinter, so a host's own hinter is
         // covered too. SGR is kept only while coloring is on: hinters style
         // their own output, and with coloring off any SGR came from history.
-        let hint: String = if self.hints_active() {
-            self.hinter.as_mut().map_or_else(String::new, |hinter| {
+        let hint = match (site, self.hinter.as_mut()) {
+            (Some(site), Some(hinter)) => {
                 let hint = hinter.handle(
                     hinted_line,
-                    cursor,
+                    hinted_pos,
                     self.history.as_ref(),
                     use_ansi_coloring,
                     &self.cwd.clone().unwrap_or_else(|| {
@@ -3705,29 +3721,28 @@ impl Reedline {
                     self.painter.semantic_markers(),
                     self.painter.paints_frames(),
                 );
-                let Some(closers) = trailing_closers.as_deref() else {
-                    return hint;
-                };
-                // The raw hint, not the escaped one: the closers' offsets
-                // index what accepting inserts.
-                let full = hinter.complete_hint();
-                hint_replaces_closers = !full.is_empty()
-                    && closer_offsets_for_hint(
-                        self.highlighter.as_ref(),
-                        buffer_to_paint,
-                        cursor,
-                        &full,
-                        closers,
-                    )
-                    .is_some();
-                if hint_replaces_closers {
-                    hint
-                } else {
-                    String::new()
+                if let HintSite::OverClosers(closers) = &site {
+                    // The raw hint, not the escaped one: the closers' offsets
+                    // index what accepting inserts.
+                    let full = hinter.complete_hint();
+                    hint_replaces_closers = !full.is_empty()
+                        && closer_offsets_for_hint(
+                            self.highlighter.as_ref(),
+                            buffer_to_paint,
+                            cursor,
+                            &full,
+                            closers,
+                        )
+                        .is_some();
                 }
-            })
-        } else {
-            String::new()
+                // A hint the highlighter does not see closing the closers would
+                // drop them on accept, so it does not show.
+                match site {
+                    HintSite::OverClosers(_) if !hint_replaces_closers => String::new(),
+                    _ => hint,
+                }
+            }
+            _ => String::new(),
         };
 
         Composed {
@@ -3772,6 +3787,13 @@ impl Reedline {
                 &composed.after_cursor,
                 &composed.hint,
             )
+        };
+        // The status line goes with the text, which a hint wrapping over rows
+        // would keep it away from.
+        let lines = if self.status_line.is_some() {
+            lines.with_hint_on_one_row(self.painter.screen_width())
+        } else {
+            lines
         };
         let mut lines = match &composed.bare_buffer {
             // Drawn in place of the closers, as above.
@@ -10694,6 +10716,29 @@ mod tests {
         assert_eq!(buffer_and_cursor(&rl), ("(gs)", 3));
     }
 
+    /// A hint that continues the text goes nowhere but after it: with more line
+    /// after the cursor none is drawn, and none is accepted.
+    #[rstest]
+    #[case::at_the_end(&[], true)]
+    #[case::before_a_word(&[EditCommand::MoveWordLeft { select: false }], false)]
+    #[case::at_the_start(&[EditCommand::MoveToStart { select: false }], false)]
+    fn a_hint_continues_the_line_or_is_not_there(
+        #[case] moves: &[EditCommand],
+        #[case] hinted: bool,
+    ) {
+        let (mut rl, _) = paired_line_with_hint("cargo check", " --all", None);
+        rl.run_edit_commands(moves);
+        assert_eq!(repaint_output(&mut rl).contains("--all"), hinted);
+
+        accept_hint(&mut rl, true);
+        let expected = if hinted {
+            "cargo check --all"
+        } else {
+            "cargo check"
+        };
+        assert_eq!(rl.editor.get_buffer(), expected);
+    }
+
     // Without a highlighter that says how the hint closes them, the closers
     // are left alone: no hint is drawn over them and none is accepted.
     #[test]
@@ -10819,8 +10864,9 @@ mod tests {
         .unwrap();
         assert!(menu_is_active(&rl), "setup: menu is open");
 
+        *asked.lock().unwrap() = Default::default();
         let output = repaint_output(&mut rl);
-        assert_eq!(*asked.lock().unwrap(), ("(gs)".to_string(), 3));
+        assert_eq!(*asked.lock().unwrap(), Default::default(), "asked for none");
         assert!(output.contains(')'), "closers dropped: {output:?}");
 
         accept_hint(&mut rl, true);
@@ -11290,6 +11336,33 @@ mod tests {
         assert!(!output.contains(hint));
         assert!(output.contains("ls27"));
         assert!(!output.contains("ls28"));
+    }
+
+    /// The status line stays on the row after the text: a hint that does not fit
+    /// the text's row is cut short, and is accepted whole all the same.
+    #[rstest]
+    #[case::fits(" -l", " -l")]
+    #[case::wraps(concat!(" 456789", "0123456789012345678901234567890123456789"), " 4567890123456789...")]
+    #[case::goes_on_below(" {\n  a\n}", " {...")]
+    #[case::keeps_its_style_to_itself("\x1b[2m -l\n\x1b[0mb", "\x1b[2m -l...\x1b[0m")]
+    fn a_hint_leaves_the_status_line_next_to_the_text(
+        #[case] hint: &'static str,
+        #[case] drawn: &str,
+    ) {
+        let (rl, _) = engine_with_status_line();
+        let mut rl = rl.with_hinter(Box::new(FixedHinter(hint)));
+        rl.painter = Painter::new(W::capture());
+        rl.painter.handle_resize(25, 24);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.repaint(&short_prompt()).unwrap();
+        let painted = String::from_utf8_lossy(rl.painter.captured_for_test()).into_owned();
+
+        let (above, _) = painted.split_once(STATUS_TEXT).expect("a status line");
+        assert!(above.contains(drawn), "{above:?}");
+        assert!(above.ends_with("\x1b[2;1H"), "on the second row: {above:?}");
+
+        accept_hint(&mut rl, true);
+        assert_eq!(rl.current_buffer_contents(), format!("ls{hint}"));
     }
 
     /// The case settling has to cover with no menu open: the menu that asked for
