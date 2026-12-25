@@ -12,7 +12,7 @@ use super::{
         available_lines, get_match_indices, shown_indices, style_suggestion, truncate_with_ansi,
         CommonPrefix, CompletionSession,
     },
-    Menu, MenuBuilder, MenuEvent, MenuPlacement, MenuSettings,
+    Menu, MenuBuilder, MenuEvent, MenuPlacement, MenuSettings, PreviewScroll,
 };
 use crate::{
     core_editor::Editor,
@@ -43,6 +43,9 @@ pub struct PanelPreview {
     pub title: Option<String>,
     /// Optional summary or footer rendered in the preview frame's bottom border.
     pub footer: Option<String>,
+    /// The most rows of the body shown at once, where it should take fewer than there is room
+    /// for. The others are scrolled to, as those are that there is no room for.
+    pub max_rows: Option<usize>,
 }
 
 impl PanelPreview {
@@ -50,8 +53,7 @@ impl PanelPreview {
     pub fn new(lines: Vec<String>) -> Self {
         Self {
             lines,
-            title: None,
-            footer: None,
+            ..Self::default()
         }
     }
 
@@ -71,6 +73,21 @@ impl PanelPreview {
             footer: Some(footer.into()),
             ..self
         }
+    }
+
+    /// Show at most `rows` rows of the body at once.
+    #[must_use]
+    pub fn with_max_rows(self, rows: usize) -> Self {
+        Self {
+            max_rows: Some(rows),
+            ..self
+        }
+    }
+
+    /// The rows of the body shown at once, at least one, where there is room for `room`.
+    fn rows_in(&self, room: usize) -> usize {
+        let wanted = self.max_rows.unwrap_or(usize::MAX).min(self.lines.len());
+        wanted.min(room).max(1)
     }
 
     /// Whether the preview contains no lines to display.
@@ -111,8 +128,9 @@ pub trait PanelDelegate: Send {
         None
     }
 
-    /// A preview of the selected suggestion, at most `cols` columns wide and
-    /// `rows` lines long, for the pane beside or below the list. Asked when the
+    /// A preview of the selected suggestion, at most `cols` columns wide, for the pane beside
+    /// or below the list, which shows at most `rows` lines of it at once and is scrolled to the
+    /// others. Asked when the
     /// selection moves, and again when the list or the room for the pane
     /// changes; it is kept in between.
     fn preview(
@@ -221,6 +239,8 @@ struct State {
 struct Previewed {
     asked: PreviewAsked,
     preview: Option<PanelPreview>,
+    /// The first line of the body shown, as far as it was scrolled.
+    top: usize,
 }
 
 /// The suggestion a preview is of, by its index, and the room it was asked to fit.
@@ -365,6 +385,15 @@ impl PanelMenu {
     /// The delegate's preview of the selected suggestion, when it gave one.
     fn preview(&self) -> Option<&PanelPreview> {
         self.state.preview.as_ref()?.preview.as_ref()
+    }
+
+    /// The first line of the preview shown where `rows` of them are, and the last it could be.
+    fn preview_top(&self, rows: usize) -> (usize, usize) {
+        (self.state.preview.as_ref()).map_or((0, 0), |previewed| {
+            let lines = previewed.preview.as_ref().map_or(0, |p| p.lines.len());
+            let last = lines.saturating_sub(rows);
+            (previewed.top.min(last), last)
+        })
     }
 
     fn first_enabled_index(&self) -> Option<usize> {
@@ -529,7 +558,14 @@ impl PanelMenu {
                 .zip(self.delegate.as_mut())
                 .and_then(|(item, delegate)| delegate.preview(item, asked.cols, asked.rows))
                 .filter(|preview| !preview.is_empty());
-            self.state.preview = Some(Previewed { asked, preview });
+            // Another room for the same preview leaves it where it was read.
+            let same = (self.state.preview.as_ref()).filter(|p| p.asked.index == asked.index);
+            let top = same.map_or(0, |p| p.top);
+            self.state.preview = Some(Previewed {
+                asked,
+                preview,
+                top,
+            });
         }
         self.state.row_offset = self.plan_layout(self.width, self.available_rows).first_row;
     }
@@ -757,10 +793,7 @@ impl PanelMenu {
         };
         let beside_room = screen_cols.saturating_sub(squeezed + 1);
         if beside_room >= MIN_PREVIEW_BESIDE {
-            let rows = preview
-                .lines
-                .len()
-                .clamp(1, usize::from(avail.saturating_sub(BORDER_ROWS).max(1)));
+            let rows = preview.rows_in(usize::from(avail.saturating_sub(BORDER_ROWS)));
             let inner = (preview_content_width(preview, rows) + 2).min(beside_room);
             let list_cols = base_cols.min(screen_cols - 1 - inner);
             return (window, list_cols - 2, PreviewLayout::Beside { inner, rows });
@@ -777,10 +810,7 @@ impl PanelMenu {
         if usize::from(avail).saturating_sub(list_height) < 3 {
             return (window, list_inner, PreviewLayout::None);
         }
-        let rows = preview
-            .lines
-            .len()
-            .clamp(1, usize::from(avail) - list_height - 2);
+        let rows = preview.rows_in(usize::from(avail) - list_height - 2);
         let shared = list_inner
             .max(preview_content_width(preview, rows) + 2)
             .min(max_inner);
@@ -1026,27 +1056,28 @@ impl PanelMenu {
         rows: usize,
         ansi: bool,
     ) -> Block {
-        let hidden = preview.lines.len().saturating_sub(rows);
+        let (top, last) = self.preview_top(rows);
+        let shown = preview.lines.iter().skip(top).take(rows);
         let body: Vec<String> = if inner < 2 {
-            preview
-                .lines
-                .iter()
-                .take(rows)
+            shown
                 .map(|line| pad_cell_right(line, inner, ansi, None))
                 .collect()
         } else {
             let cols = inner - 2;
-            preview
-                .lines
-                .iter()
-                .take(rows)
+            shown
                 .map(|line| format!(" {} ", pad_cell_right(line, cols, ansi, None)))
                 .collect()
         };
-        let label = match &preview.footer {
-            Some(f) if !f.is_empty() => f.clone(),
-            _ if hidden > 0 => format!("+{hidden}"),
-            _ => String::new(),
+        // Which way there is more.
+        let more = match (top, last) {
+            (_, 0) => "",
+            (0, _) => "↓",
+            (top, last) if top == last => "↑",
+            _ => "↕",
+        };
+        let label = match preview.footer.as_deref().unwrap_or_default() {
+            "" if last > 0 => format!("+{last} {more}"),
+            footer => format!("{footer} {more}").trim_end().to_owned(),
         };
         let body = if body.is_empty() {
             vec![" ".repeat(inner)]
@@ -1315,6 +1346,51 @@ impl Menu for PanelMenu {
             .join("\n")
     }
 
+    fn scroll_preview(&mut self, by: PreviewScroll) -> bool {
+        let layout = self.plan_layout(self.width, self.available_rows);
+        let rows = match layout.preview {
+            PreviewLayout::Beside { rows, .. } | PreviewLayout::Stacked { rows, .. } => rows,
+            PreviewLayout::None => return false,
+        };
+        let (top, last) = self.preview_top(rows);
+        let lines = match by {
+            PreviewScroll::Lines(lines) => lines,
+            PreviewScroll::HalfPages(halves) => {
+                halves * isize::try_from((rows / 2).max(1)).unwrap_or(isize::MAX)
+            }
+        };
+        if let Some(previewed) = &mut self.state.preview {
+            previewed.top = top.saturating_add_signed(lines).min(last);
+        }
+        last > 0
+    }
+
+    fn preview_at(
+        &self,
+        column: u16,
+        menu_row: u16,
+        terminal_columns: u16,
+        available_lines: u16,
+    ) -> bool {
+        let layout = self.plan_layout(terminal_columns, available_lines);
+        let (column, row) = (usize::from(column), usize::from(menu_row));
+        let (columns, rows) = match layout.preview {
+            PreviewLayout::Beside { inner, rows } => {
+                let first = layout.left + layout.list_width();
+                (first..first + inner + 1, 0..rows + 2)
+            }
+            PreviewLayout::Stacked { inner, rows } => {
+                let first = layout.visible.len() + usize::from(BORDER_ROWS);
+                (
+                    layout.left..layout.left + inner + 2,
+                    first..first + rows + 2,
+                )
+            }
+            PreviewLayout::None => return false,
+        };
+        columns.contains(&column) && rows.contains(&row)
+    }
+
     fn placement(&self, _use_ansi_coloring: bool) -> MenuPlacement {
         let layout = self.plan_layout(self.width, self.available_rows);
         if layout.framed {
@@ -1389,16 +1465,19 @@ fn quiet_row(text: &str, inner: usize, style: Option<Style>) -> String {
     format!(" {}{pad}", paint(style, &clipped.text))
 }
 
+/// The columns `preview` asks for where `rows` of its lines are shown: those of any of its
+/// lines, so that the frame stays as wide while it is scrolled, or of the title or the footer.
 fn preview_content_width(preview: &PanelPreview, rows: usize) -> usize {
-    let widest = preview
-        .lines
-        .iter()
-        .take(rows)
+    let widest = (preview.lines.iter())
         .map(|line| cell_width(line))
         .max()
         .unwrap_or(1);
+    let mark = if preview.lines.len() > rows { 2 } else { 0 };
     let title_w = preview.title.as_deref().map_or(0, |t| cell_width(t) + 2);
-    let footer_w = preview.footer.as_deref().map_or(0, |f| cell_width(f) + 2);
+    let footer_w = preview
+        .footer
+        .as_deref()
+        .map_or(0, |f| cell_width(f) + 2 + mark);
     widest.max(title_w).max(footer_w)
 }
 

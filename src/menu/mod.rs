@@ -75,6 +75,16 @@ pub enum MenuEvent {
     PreviousPage,
 }
 
+/// How far to scroll the preview a menu shows, down where it is positive. See
+/// [`Menu::scroll_preview`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewScroll {
+    /// By lines, as the mouse wheel does.
+    Lines(isize),
+    /// By halves of what is shown at once, as the keys do.
+    HalfPages(isize),
+}
+
 /// Where a menu is drawn below the cursor's row: on rows it has to itself,
 /// or over what those rows hold. See [`Menu::placement`].
 ///
@@ -292,6 +302,24 @@ pub trait Menu: Send {
 
     /// Select the entry with the given index.
     fn set_selection(&mut self, _index: usize) {}
+
+    /// Scroll the preview of the selected entry, as far as it goes. Returns whether one is
+    /// shown that has more to it than is shown at once.
+    fn scroll_preview(&mut self, _by: PreviewScroll) -> bool {
+        false
+    }
+
+    /// Whether the preview is what is shown at (`column`, `menu_row`), as
+    /// [`Menu::selection_at`] counts them.
+    fn preview_at(
+        &self,
+        _column: u16,
+        _menu_row: u16,
+        _terminal_columns: u16,
+        _available_lines: u16,
+    ) -> bool {
+        false
+    }
 
     /// Whether the currently highlighted entry may be accepted on `<Enter>` /
     /// [`ReedlineEvent::MenuAccept`](crate::ReedlineEvent::MenuAccept).
@@ -783,6 +811,21 @@ impl Menu for ReedlineMenu {
 
     fn set_selection(&mut self, index: usize) {
         self.as_mut().set_selection(index);
+    }
+
+    fn scroll_preview(&mut self, by: PreviewScroll) -> bool {
+        self.as_mut().scroll_preview(by)
+    }
+
+    fn preview_at(
+        &self,
+        column: u16,
+        menu_row: u16,
+        terminal_columns: u16,
+        available_lines: u16,
+    ) -> bool {
+        self.as_ref()
+            .preview_at(column, menu_row, terminal_columns, available_lines)
     }
 
     fn can_accept_selection(&self) -> bool {

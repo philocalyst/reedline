@@ -19,6 +19,10 @@ pub enum MouseButton {
     Right,
     /// Middle mouse button
     Middle,
+    /// The wheel, turned up
+    WheelUp,
+    /// The wheel, turned down
+    WheelDown,
 }
 
 impl From<crossterm::event::MouseButton> for MouseButton {
@@ -1256,13 +1260,13 @@ pub enum ReedlineEvent {
     #[strum_discriminants(strum(serialize = "Esc", serialize = "Escape"))]
     Esc,
 
-    /// Mouse click event with screen coordinates
+    /// Mouse click or wheel event with screen coordinates
     Mouse {
         /// Column (x) position, 0-indexed from left
         column: u16,
         /// Row (y) position, 0-indexed from top
         row: u16,
-        /// Which mouse button was clicked
+        /// Which mouse button was clicked, or which way the wheel was turned
         button: MouseButton,
     },
 
@@ -1363,6 +1367,14 @@ pub enum ReedlineEvent {
 
     /// Move to the previous history page
     MenuPagePrevious,
+
+    /// Scroll the preview of the selected element of the menu up by half of what is shown.
+    /// Inapplicable, as is [`MenuPreviewDown`](Self::MenuPreviewDown), when no menu shows a
+    /// preview with more to it than is shown, so `UntilFound` falls through to the next event.
+    MenuPreviewUp,
+
+    /// Scroll the preview of the selected element of the menu down by half of what is shown
+    MenuPreviewDown,
 
     /// Triggers an immediate return from [`Reedline::read_line()`](crate::Reedline::read_line) with an opaque payload.
     ///

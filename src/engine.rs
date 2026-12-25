@@ -37,14 +37,15 @@ use {
             bracketed_paste::BracketedPasteGuard,
             editor_job, input,
             kitty::KittyProtocolGuard,
+            mouse::MouseGuard,
             raw_mode,
             semantic_prompt::{Osc133ClickEventsMarkers, SemanticPromptMarkers},
         },
         utils::text_manipulation,
         AbbrExpandContext, AutoPairAction, AutoPairContext, AutoPairs, EditCommand,
-        ExampleHighlighter, Highlighter, LineBuffer, Menu, MenuEvent, MouseButton, Prompt,
-        PromptHistorySearch, ReedlineMenu, Signal, StatusLine, UndoBehavior, ValidationResult,
-        Validator,
+        ExampleHighlighter, Highlighter, LineBuffer, Menu, MenuEvent, MouseButton, PreviewScroll,
+        Prompt, PromptHistorySearch, ReedlineMenu, Signal, StatusLine, UndoBehavior,
+        ValidationResult, Validator,
     },
     crossterm::{
         cursor::SetCursorStyle,
@@ -110,7 +111,13 @@ enum InputMode {
     HistoryTraversal,
 }
 
-/// Configuration for mouse click-to-cursor support.
+/// The lines of a preview that a notch of the mouse wheel scrolls.
+const WHEEL_LINES: isize = 3;
+
+/// Configuration for mouse support: a click moves the cursor, or the selection of an open menu.
+///
+/// While a menu is open the terminal is asked to report the mouse, for the wheel to scroll the
+/// menu. Its own selection of text works again once the menu is closed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum MouseClickMode {
     /// Disable mouse click handling.
@@ -269,6 +276,7 @@ pub struct Reedline {
 
     // Manage bracketed paste mode
     bracketed_paste: BracketedPasteGuard,
+    mouse: MouseGuard,
 
     // Manage optional kitty protocol
     kitty_protocol: KittyProtocolGuard,
@@ -706,6 +714,7 @@ impl Reedline {
             buffer_editor: None,
             cursor_shapes: None,
             bracketed_paste: BracketedPasteGuard::default(),
+            mouse: MouseGuard::default(),
             kitty_protocol: KittyProtocolGuard::default(),
             immediately_accept: false,
             break_signal: None,
@@ -1466,6 +1475,7 @@ impl Reedline {
             let _ignore = self.painter.show_cursor();
         }
 
+        self.mouse.set(false);
         self.bracketed_paste.exit();
         self.kitty_protocol.exit();
         // The read's own error is the one to report. On a terminal that went
@@ -2188,9 +2198,7 @@ impl Reedline {
                 row,
                 button,
             } => {
-                if button == MouseButton::Left {
-                    self.handle_mouse_click(column, row)?;
-                }
+                self.handle_mouse(column, row, button);
                 Ok(EventStatus::Handled)
             }
             ReedlineEvent::Resize(width, height) => {
@@ -2239,6 +2247,8 @@ impl Reedline {
             | ReedlineEvent::MenuRight
             | ReedlineEvent::MenuPageNext
             | ReedlineEvent::MenuPagePrevious
+            | ReedlineEvent::MenuPreviewUp
+            | ReedlineEvent::MenuPreviewDown
             | ReedlineEvent::SwitchMode(_) => Ok(EventStatus::Inapplicable),
         }
     }
@@ -2403,6 +2413,8 @@ impl Reedline {
                         Ok(EventStatus::Handled)
                     })
             }
+            ReedlineEvent::MenuPreviewUp => Ok(self.scroll_menu_preview(-1)),
+            ReedlineEvent::MenuPreviewDown => Ok(self.scroll_menu_preview(1)),
             ReedlineEvent::HistoryHintComplete => Ok(self.accept_history_hint(true)),
             ReedlineEvent::HistoryHintWordComplete => Ok(self.accept_history_hint(false)),
             ReedlineEvent::Esc => {
@@ -2690,9 +2702,7 @@ impl Reedline {
                 row,
                 button,
             } => {
-                if button == MouseButton::Left {
-                    self.handle_mouse_click(column, row)?;
-                }
+                self.handle_mouse(column, row, button);
                 Ok(EventStatus::Handled)
             }
             ReedlineEvent::None => Ok(EventStatus::Inapplicable),
@@ -2755,83 +2765,94 @@ impl Reedline {
         status
     }
 
-    fn handle_mouse_click(&mut self, column: u16, row: u16) -> Result<()> {
-        if self.input_mode != InputMode::Regular {
-            return Ok(());
+    /// Scroll the preview of the menu on screen by `halves` of what is shown of it.
+    fn scroll_menu_preview(&mut self, halves: isize) -> EventStatus {
+        let scrolled = (self.menus.iter_mut().find(|menu| menu.is_visible()))
+            .is_some_and(|menu| menu.scroll_preview(PreviewScroll::HalfPages(halves)));
+        if scrolled {
+            EventStatus::Handled
+        } else {
+            EventStatus::Inapplicable
         }
+    }
 
+    /// A click puts the cursor, or the selection of the menu on screen, where the pointer is.
+    /// The wheel scrolls the preview it is over, and elsewhere moves the selection.
+    fn handle_mouse(&mut self, column: u16, row: u16, button: MouseButton) {
+        if self.input_mode != InputMode::Regular {
+            return;
+        }
+        let under = self.under_pointer(column, row);
+        let menu = self.menus.iter_mut().find(|menu| menu.is_visible());
+        match (button, under, menu) {
+            (MouseButton::Left, FrameClick::Buffer(offset), _) => self.editor.edit_buffer(
+                |buf| buf.set_insertion_point(offset),
+                UndoBehavior::MoveCursor,
+            ),
+            (
+                MouseButton::Left,
+                FrameClick::Menu {
+                    column,
+                    row,
+                    columns,
+                    rows,
+                },
+                Some(menu),
+            ) => {
+                if let Some(index) = menu.selection_at(column, row, columns, rows) {
+                    menu.set_selection(index);
+                }
+            }
+            (MouseButton::WheelUp | MouseButton::WheelDown, under, Some(menu)) => {
+                let down = button == MouseButton::WheelDown;
+                match under {
+                    FrameClick::Menu {
+                        column,
+                        row,
+                        columns,
+                        rows,
+                    } if menu.preview_at(column, row, columns, rows) => {
+                        let lines = if down { WHEEL_LINES } else { -WHEEL_LINES };
+                        menu.scroll_preview(PreviewScroll::Lines(lines));
+                    }
+                    _ if down => menu.menu_event(MenuEvent::MoveDown),
+                    _ => menu.menu_event(MenuEvent::MoveUp),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What the last paint shows on the screen cell `(column, row)`.
+    fn under_pointer(&mut self, column: u16, row: u16) -> FrameClick {
+        let buffer = self.editor.get_buffer();
         // After a frame paint the frame says what is under the pointer, and
         // there is no snapshot to ask: that paint dropped it.
         if self.mouse_click_mode.is_enabled() {
             // A click comes with its screen row, and a prompt drawn from
             // the cursor has not asked for its own until now.
             self.painter.settle_floating_anchor();
-            let buffer = self.editor.get_buffer();
             if let Some(click) = self.painter.click_in_frame(column, row, buffer) {
-                match click {
-                    FrameClick::Buffer(offset) => self.editor.edit_buffer(
-                        |buf| buf.set_insertion_point(offset),
-                        UndoBehavior::MoveCursor,
-                    ),
-                    FrameClick::Menu {
-                        column,
-                        row,
-                        columns,
-                        rows,
-                    } => self.accept_menu_click(column, row, columns, rows),
-                    FrameClick::Nothing => {}
-                }
-                return Ok(());
+                return click;
             }
         }
-
-        let snapshot = match &self.last_render_snapshot {
-            Some(snapshot) => snapshot,
-            None => return Ok(()),
+        let Some(snapshot) = &self.last_render_snapshot else {
+            return FrameClick::Nothing;
         };
-
-        // Try to select the entry under the pointer if a menu is active
+        // While a menu is open the pointer is over it or over nothing.
         if snapshot.menu_active {
-            let Some(menu_start_row) = snapshot.menu_start_row else {
-                return Ok(());
-            };
-            let Some(menu_row) = row.checked_sub(menu_start_row) else {
-                return Ok(());
-            };
-            let terminal_columns = snapshot.screen_width;
-            let available_lines = snapshot.screen_height.saturating_sub(menu_start_row);
-            self.accept_menu_click(column, menu_row, terminal_columns, available_lines);
-            return Ok(());
+            return (snapshot.menu_start_row)
+                .and_then(|start| Some((start, row.checked_sub(start)?)))
+                .map_or(FrameClick::Nothing, |(start, row)| FrameClick::Menu {
+                    column,
+                    row,
+                    columns: snapshot.screen_width,
+                    rows: snapshot.screen_height.saturating_sub(start),
+                });
         }
-
-        let buffer = self.editor.get_buffer();
-        if let Some(offset) = self.painter.screen_to_buffer_offset(snapshot, column, row) {
-            if buffer.is_char_boundary(offset) {
-                self.editor.edit_buffer(
-                    |buf| buf.set_insertion_point(offset),
-                    UndoBehavior::MoveCursor,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn accept_menu_click(
-        &mut self,
-        column: u16,
-        menu_row: u16,
-        terminal_columns: u16,
-        available_lines: u16,
-    ) {
-        let Some(menu) = self.menus.iter_mut().find(|menu| menu.is_visible()) else {
-            return;
-        };
-        let Some(index) = menu.selection_at(column, menu_row, terminal_columns, available_lines)
-        else {
-            return;
-        };
-
-        menu.set_selection(index);
+        (self.painter.screen_to_buffer_offset(snapshot, column, row))
+            .filter(|&offset| buffer.is_char_boundary(offset))
+            .map_or(FrameClick::Nothing, FrameClick::Buffer)
     }
 
     fn active_menu(&mut self) -> Option<&mut ReedlineMenu> {
@@ -3990,6 +4011,7 @@ impl Reedline {
             use_ansi_coloring,
             &self.cursor_shapes,
         )?;
+        (self.mouse).set(menu.is_some() && self.mouse_click_mode.is_enabled());
 
         // A snapshot of this paint or none: a frame paint leaves no layout,
         // and the snapshot of an earlier paint is of a screen it drew over.
@@ -12073,6 +12095,79 @@ mod tests {
         }
         rl2.handle_event(&prompt, ReedlineEvent::Enter).unwrap();
         assert_eq!(rl2.current_buffer_contents(), "cd delta");
+    }
+
+    /// The wheel and the keys scroll the preview to all there is of it. The wheel elsewhere moves
+    /// the selection, and the terminal reports the mouse only while a menu is open.
+    #[rstest]
+    fn a_preview_scrolls(#[values(false, true)] frame: bool) {
+        struct Pages;
+        impl crate::PanelDelegate for Pages {
+            fn preview(&mut self, of: &Suggestion, _: u16, _: u16) -> Option<crate::PanelPreview> {
+                let lines = (1..=9).map(|n| format!("{} line {n}", of.value)).collect();
+                let preview = crate::PanelPreview::new(lines).with_max_rows(4);
+                Some(preview.with_footer("about"))
+            }
+        }
+        let prompt = status_prompt();
+        let mut rl = engine_with_panel_menu("cd ", frame).with_mouse_click(MouseClickMode::Enabled);
+        rl.painter = Painter::new(W::screen(80, 12));
+        rl.painter.set_paints_frames(frame);
+        rl.painter.handle_resize(80, 12);
+        rl.painter.force_prompt_anchored_for_test(0);
+        rl.menus = vec![ReedlineMenu::EngineCompleter(Box::new(
+            crate::PanelMenu::default()
+                .with_name("completion_menu")
+                .with_delegate(Box::new(Pages)),
+        ))];
+        let mut shown = |event: ReedlineEvent| {
+            let status = rl.handle_event(&prompt, event).unwrap();
+            rl.repaint(&prompt).unwrap();
+            let rows = rl.painter.screen_rows_for_test();
+            let of_preview = |row: &String| Some(row.split_once(" line ")?.1[..1].to_owned());
+            let lines = rows.iter().filter_map(of_preview).collect::<String>();
+            let mark = (rows.iter()).find_map(|row| row.split_once("about ")?.1.chars().next());
+            let at = |text: &str| {
+                let row = rows.iter().position(|row| row.contains(text))?;
+                let column = rows[row][..rows[row].find(text)?].chars().count();
+                Some((u16::try_from(column).ok()?, u16::try_from(row).ok()?))
+            };
+            let places = (at("line"), at("> "));
+            let handled = matches!(status, EventStatus::Handled);
+            (handled, lines, mark, places, rl.mouse.is_on())
+        };
+        let (handled, .., reported) = shown(ReedlineEvent::MenuPreviewDown);
+        assert!(!handled && !reported, "no menu is open");
+
+        let (_, lines, mark, places, reported) =
+            shown(ReedlineEvent::Menu("completion_menu".into()));
+        assert_eq!((lines.as_str(), mark, reported), ("1234", Some('↓'), true));
+        let (Some(preview), Some(list)) = places else {
+            panic!("{places:?}")
+        };
+        let wheel = |(column, row), button| ReedlineEvent::Mouse {
+            column,
+            row,
+            button,
+        };
+        let (up, down) = (MouseButton::WheelUp, MouseButton::WheelDown);
+        for (event, want) in [
+            (wheel(preview, down), ("4567", '↕')),
+            (wheel(preview, down), ("6789", '↑')),
+            (wheel(preview, down), ("6789", '↑')),
+            (ReedlineEvent::MenuPreviewUp, ("4567", '↕')),
+            (ReedlineEvent::MenuPreviewDown, ("6789", '↑')),
+            (wheel(preview, up), ("3456", '↕')),
+            // Another entry is read from the start.
+            (wheel(list, down), ("1234", '↓')),
+        ] {
+            let (handled, lines, mark, ..) = shown(event.clone());
+            assert_eq!((lines.as_str(), mark), (want.0, Some(want.1)), "{event:?}");
+            assert!(handled, "{event:?}");
+        }
+        let (.., reported) = shown(ReedlineEvent::Esc);
+        assert!(!reported);
+        assert_eq!(rl.current_buffer_contents(), "cd ");
     }
 
     #[test]

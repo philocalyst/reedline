@@ -145,6 +145,8 @@ pub fn add_common_navigation_bindings(kb: &mut Keybindings) {
             ReedlineEvent::LeaveHistory,
         ]),
     );
+    kb.add_binding(KM::ALT, KC::Up, ReedlineEvent::MenuPreviewUp);
+    kb.add_binding(KM::ALT, KC::Down, ReedlineEvent::MenuPreviewDown);
     kb.add_binding(
         KM::NONE,
         KC::Right,

@@ -338,7 +338,8 @@ mod menu;
 pub use menu::{
     menu_functions, ColumnarMenu, DescriptionMenu, DescriptionMode, DescriptionPosition, IdeMenu,
     InputMode, ListMenu, Menu, MenuBuilder, MenuEvent, MenuPlacement, MenuSettings, MenuTextStyle,
-    OutputMode, PanelDelegate, PanelMenu, PanelPreview, PanelRow, ReedlineMenu, TraversalDirection,
+    OutputMode, PanelDelegate, PanelMenu, PanelPreview, PanelRow, PreviewScroll, ReedlineMenu,
+    TraversalDirection,
 };
 
 mod terminal_extensions;
