@@ -394,6 +394,8 @@ mod tests {
     /// A pty pair: the master, played by the terminal, and the watched slave
     fn pty() -> (std::fs::File, Watch) {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        // A process spawned by another test must not keep the master alive.
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
         grantpt(&master).unwrap();
         unlockpt(&master).unwrap();
         let path = ptsname(&master, Vec::new()).unwrap();
@@ -526,6 +528,11 @@ mod tests {
     fn a_dead_tty_fails_the_poll_before_crossterm_is_asked() {
         let (master, watch) = pty();
         drop(master);
+        // Wait for the kernel to report the hangup before testing the zero-time probe.
+        assert_eq!(
+            wait_past_resizes(&watch).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
         let err = watch
             .poll_with(Duration::from_secs(5), |_| {
                 panic!("crossterm was asked about a dead tty")

@@ -1,8 +1,3 @@
-// The derives on `EditCommand` (strum's `From` impls in particular) are sibling
-// items, so only a module-level allow reaches them while the deprecated
-// `MoveWordRightEnd` is still defined here.
-#![allow(deprecated)]
-
 use crate::core_editor::EditCommandStatus;
 use crate::PromptEditMode;
 use crossterm::event::{Event, KeyEvent, KeyEventKind};
@@ -452,19 +447,6 @@ pub enum EditCommand {
 
     /// Move one WORD to the right, stop at start of WORD
     MoveBigWordRightStart {
-        /// Select the text between the current cursor position and destination
-        select: bool,
-    },
-
-    /// Move one word to the right, stop at end of word
-    ///
-    /// The same move as [`EditCommand::MoveWordRight`], which lands where the
-    /// active caret shows a word's end.
-    #[deprecated(
-        since = "0.53.0",
-        note = "use `EditCommand::MoveWordRight`, the same move"
-    )]
-    MoveWordRightEnd {
         /// Select the text between the current cursor position and destination
         select: bool,
     },
@@ -1015,7 +997,6 @@ impl EditCommand {
             | EditCommand::MoveWordRight { select, .. }
             | EditCommand::MoveWordRightStart { select, .. }
             | EditCommand::MoveBigWordRightStart { select, .. }
-            | EditCommand::MoveWordRightEnd { select, .. }
             | EditCommand::MoveBigWordRightEnd { select, .. }
             | EditCommand::MoveRightUntil { select, .. }
             | EditCommand::MoveRightBefore { select, .. }
@@ -1332,6 +1313,29 @@ pub enum ReedlineEvent {
     /// active one has nothing to accept, so it composes: `UntilFound` falls through to
     /// the next event, and `Multiple` can follow it with an edit, e.g. a space that
     /// accepts the completion and keeps typing.
+    ///
+    /// # Example
+    ///
+    /// With a completion menu configured, this Emacs binding makes an unmodified
+    /// `/` accept the highlighted item when possible, or insert a slash otherwise.
+    ///
+    /// ```
+    /// use reedline::{
+    ///     default_emacs_keybindings, EditCommand, Emacs, KeyCode, KeyModifiers, Reedline,
+    ///     ReedlineEvent,
+    /// };
+    ///
+    /// let mut keybindings = default_emacs_keybindings();
+    /// keybindings.add_binding(
+    ///     KeyModifiers::NONE,
+    ///     KeyCode::Char('/'),
+    ///     ReedlineEvent::UntilFound(vec![
+    ///         ReedlineEvent::MenuAccept,
+    ///         ReedlineEvent::Edit(vec![EditCommand::InsertChar('/')]),
+    ///     ]),
+    /// );
+    /// let _editor = Reedline::create().with_edit_mode(Box::new(Emacs::new(keybindings)));
+    /// ```
     MenuAccept,
 
     /// Close the active menu without leaving the edit mode, as `Esc` does in vi

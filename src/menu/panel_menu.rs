@@ -384,6 +384,9 @@ impl PanelMenu {
 
     /// The delegate's preview of the selected suggestion, when it gave one.
     fn preview(&self) -> Option<&PanelPreview> {
+        if !self.settings.selection_shown {
+            return None;
+        }
         self.state.preview.as_ref()?.preview.as_ref()
     }
 
@@ -542,6 +545,13 @@ impl PanelMenu {
             && self.disabled_reason(self.state.selected).is_some()
         {
             self.state.selected = self.first_enabled_index().unwrap_or(self.state.selected);
+        }
+        // With preselection off, opening a menu must not request a preview
+        // for an entry the user hasn't chosen.
+        if !self.settings.selection_shown {
+            self.state.preview = None;
+            self.state.row_offset = self.plan_layout(self.width, self.available_rows).first_row;
+            return;
         }
         let asked = PreviewAsked {
             index: self.state.selected,
@@ -964,7 +974,7 @@ impl PanelMenu {
             }
             PanelRow::Item { index, disabled } => {
                 let item = &self.get_values()[*index];
-                let selected = *index == self.state.selected;
+                let selected = self.settings.selection_shown && *index == self.state.selected;
                 let m_style = if *disabled {
                     Some(if selected {
                         dim.dimmed().reverse()
@@ -1115,6 +1125,9 @@ impl Menu for PanelMenu {
     fn set_cursor_pos(&mut self, pos: (u16, u16)) {
         self.state.cursor_column = pos.0;
     }
+    fn set_selection_shown(&mut self, shown: bool) {
+        self.settings.selection_shown = shown;
+    }
     fn set_selection(&mut self, index: usize) {
         self.select(index, true);
     }
@@ -1138,8 +1151,7 @@ impl Menu for PanelMenu {
             && self.disabled_reason(self.state.selected).is_none()
     }
     fn selected_description(&self) -> Option<&str> {
-        self.state
-            .active
+        (self.state.active && self.settings.selection_shown)
             .then(|| self.get_values().get(self.state.selected))
             .flatten()?
             .description
@@ -1768,6 +1780,22 @@ mod tests {
 
     /// A preview is asked for when the selection moves or the room for it changes, not on each
     /// paint: a host's preview may read a file or run a program.
+    #[test]
+    fn previews_wait_for_a_selection() {
+        let asked = std::sync::Arc::default();
+        let (menu, mut editor) = opened("cd ", 8, 80);
+        let mut menu = menu.with_delegate(Box::new(CountedPreviews(std::sync::Arc::clone(&asked))));
+        menu.set_selection_shown(false);
+        menu.update_values(&mut editor, &mut Words(WORDS));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(menu.selected_description().is_none());
+        assert!(!menu.menu_string(8, false).contains("> alpha"));
+        menu.set_selection_shown(true);
+        menu.sync_state();
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(menu.menu_string(8, false).contains("> alpha"));
+    }
+
     #[test]
     fn a_preview_is_asked_once_for_each_selection() {
         let asked = std::sync::Arc::default();

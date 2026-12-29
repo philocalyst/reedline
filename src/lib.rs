@@ -254,9 +254,10 @@
 //!
 #![warn(rustdoc::missing_crate_level_docs)]
 #![warn(missing_docs)]
+#![warn(unreachable_pub)]
 // #![deny(warnings)]
 mod core_editor;
-pub use core_editor::{Editor, LineBuffer};
+pub use core_editor::Editor;
 
 mod auto_pairs;
 pub use auto_pairs::{AutoPairAction, AutoPairContext, AutoPairs};
@@ -291,8 +292,8 @@ mod history;
 pub use history::SqliteBackedHistory;
 pub use history::{
     CommandLineSearch, FileBackedHistory, History, HistoryItem, HistoryItemExtraInfo,
-    HistoryItemId, HistoryNavigationQuery, HistorySessionId, HistoryTimestamp, IgnoreAllExtraInfo,
-    JsonFilterValue, SearchDirection, SearchFilter, SearchQuery, HISTORY_SIZE,
+    HistoryItemId, HistorySessionId, HistoryTimestamp, IgnoreAllExtraInfo, JsonFilterValue,
+    SearchDirection, SearchFilter, SearchQuery, HISTORY_SIZE,
 };
 
 mod prompt;
@@ -360,4 +361,4 @@ pub use wake::Wake;
 // Reexport the key types to be independent from an explicit crossterm dependency.
 pub use crossterm::event::{KeyCode, KeyModifiers};
 pub use external_printer::{ExternalOutput, ExternalPrinter, PrinterSender};
-pub use nu_ansi_term::Color;
+pub use nu_ansi_term::{Color, Style};

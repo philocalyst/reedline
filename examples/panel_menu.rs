@@ -140,7 +140,6 @@ fn main() -> io::Result<()> {
         .with_delegate(Box::new(DemoDelegate));
 
     let mut line_editor = Reedline::create()
-        .with_frame_painter(true)
         .with_completer(Box::new(DemoCompleter))
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(panel)))
         .with_quick_completions(false)

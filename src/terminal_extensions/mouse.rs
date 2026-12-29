@@ -15,7 +15,7 @@ pub(crate) struct MouseGuard {
 impl MouseGuard {
     /// Turns reporting on or off. The terminal is written to, on the stream the painter draws
     /// to, only when that changes it, and never by a test.
-    pub fn set(&mut self, on: bool) {
+    pub(crate) fn set(&mut self, on: bool) {
         if std::mem::replace(&mut self.active, on) != on && !cfg!(test) {
             let mut stream = io::stderr();
             if stream.is_terminal() {
@@ -25,7 +25,7 @@ impl MouseGuard {
     }
 
     #[cfg(test)]
-    pub fn is_on(&self) -> bool {
+    pub(crate) fn is_on(&self) -> bool {
         self.active
     }
 }
